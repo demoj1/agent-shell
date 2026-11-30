@@ -1722,8 +1722,9 @@ When NO-DISPLAY is non-nil, don't display the shell buffer."
 
 ;;;###autoload
 (defun agent-shell--sync-buffer-name-override ()
-  "Point shell-maker at the current name of this shell buffer."
-  (unless (equal shell-maker--buffer-name-override (buffer-name))
+  "Sync the buffer name for shell-maker versions using an override."
+  (when (and (boundp 'shell-maker--buffer-name-override)
+             (not (equal shell-maker--buffer-name-override (buffer-name))))
     (setq-local shell-maker--buffer-name-override (buffer-name))))
 
 (defun agent-shell--refreshed-agent-config (config)
@@ -5467,7 +5468,7 @@ variable (see makunbound)"))
                 #'agent-shell--prompt-queue-confirm-kill-emacs)
       (add-hook 'change-major-mode-hook #'agent-shell--clean-up nil t)
       (add-hook 'window-configuration-change-hook #'agent-shell--resize-header nil t)
-      ;; shell-maker finds its buffer by name, so a plain `rename-buffer' would orphan it.
+      ;; Older shell-maker versions find their buffer by the stored name.
       (add-hook 'buffer-list-update-hook #'agent-shell--sync-buffer-name-override nil t)
       (agent-shell-ui-mode +1)
       (add-hook 'agent-shell-ui-post-expand-fragment-at-point-hook

@@ -10,6 +10,25 @@
   (file-name-directory (or load-file-name buffer-file-name))
   "Directory holding this test file.")
 
+(ert-deftest agent-shell-sync-buffer-name-override-test ()
+  (with-temp-buffer
+    (setq-local shell-maker--buffer-name-override "old-name")
+    (add-hook 'buffer-list-update-hook #'agent-shell--sync-buffer-name-override nil t)
+    (rename-buffer " *agent-shell-renamed-test*" t)
+    (run-hooks 'buffer-list-update-hook)
+    (should (equal shell-maker--buffer-name-override (buffer-name)))))
+
+(ert-deftest agent-shell-sync-buffer-name-without-override-test ()
+  (with-temp-buffer
+    (makunbound (make-local-variable 'shell-maker--buffer-name-override))
+    (setq-local major-mode 'agent-shell-mode)
+    (add-hook 'buffer-list-update-hook #'agent-shell--sync-buffer-name-override nil t)
+    (rename-buffer " *agent-shell-renamed-without-override-test*" t)
+    (run-hooks 'buffer-list-update-hook)
+    (should-not (boundp 'shell-maker--buffer-name-override))
+    (should (eq (shell-maker-buffer (make-shell-maker-config :name "Agent"))
+                (current-buffer)))))
+
 (ert-deftest agent-shell-make-environment-variables-test ()
   "Test `agent-shell-make-environment-variables' function."
   ;; Test basic key-value pairs
