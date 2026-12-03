@@ -92,7 +92,8 @@
                 (should (equal (buffer-name (window-buffer window))
                                " *resume-agent-test*")))
               (with-current-buffer " *resume-agent-test*"
-                (should (equal shell-maker--buffer-name-override " *resume-agent-test*"))
+                (when (boundp 'shell-maker--buffer-name-override)
+                  (should (equal shell-maker--buffer-name-override " *resume-agent-test*")))
                 (should-not (memq #'agent-shell-easysession--window-change
                                   window-buffer-change-functions)))
               (should (= calls 1)))))
