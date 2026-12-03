@@ -1071,6 +1071,56 @@ block -- covering the dispatch path, not just the helper in isolation."
         (should-not (map-elt state :stream-render-pending))
         (should-not (map-elt state :stream-render-timer))))))
 
+(ert-deftest agent-shell--render-pending-restore-keeps-skipped-turn-state-test ()
+  "Commands sent in a turn left out of the replay still reach STATE."
+  (dolist (verbosity '(last first-last))
+    (with-temp-buffer
+      (comint-mode)
+      (let ((agent-shell--stream-render-interval nil)
+            (agent-shell-persistent-prompt-enabled nil)
+            (state (agent-shell--make-state
+                    :buffer (current-buffer)
+                    :agent-config '((:shell-prompt . "Agent> "))))
+            (rendered nil))
+        (map-put! state :pending-restore (agent-shell--make-pending-restore))
+        (dolist (entry '(("user_message_chunk" . "first prompt")
+                         ("agent_message_chunk" . "first answer")
+                         ("user_message_chunk" . "second prompt")
+                         ("agent_message_chunk" . "second answer")
+                         ("user_message_chunk" . "third prompt")
+                         ("agent_message_chunk" . "third answer")))
+          (agent-shell--append-restore-notification
+           state (agent-shell-tests--make-session-update (car entry) (cdr entry)))
+          ;; Sent mid-history, inside the second (skipped) turn.
+          (when (equal (cdr entry) "second prompt")
+            (agent-shell--append-restore-notification
+             state '((method . "session/update")
+                     (params . ((update . ((sessionUpdate . "available_commands_update")
+                                           (availableCommands
+                                            . [((name . "review")
+                                                (description . "Review"))])))))))))
+        (cl-letf (((symbol-function 'agent-shell--create-bootstrapping-placeholders) #'ignore)
+                  ((symbol-function 'agent-shell--append-transcript) #'ignore)
+                  ((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell--render-deferred-markup) #'ignore)
+                  ((symbol-function 'agent-shell--reset-undo-history) #'ignore)
+                  ((symbol-function 'shell-maker-insert-end-of-prompt-marker) #'ignore)
+                  ((symbol-function 'agent-shell--effective-restore-verbosity)
+                   (lambda (_) verbosity))
+                  ((symbol-function 'agent-shell-viewport--buffer) (lambda (&rest _) nil))
+                  ((symbol-function 'derived-mode-p) (lambda (&rest _) t))
+                  ((symbol-function 'agent-shell-ui-update-text)
+                   (lambda (&rest args) (push (plist-get args :text) rendered)))
+                  ((symbol-function 'agent-shell-ui-update-fragment)
+                   (lambda (model &rest _) (push (map-elt model :body) rendered) nil)))
+          (agent-shell--render-pending-restore state)
+          (should (equal (map-elt state :available-commands)
+                         [((name . "review") (description . "Review"))]))
+          (should-not (member "Agent> second prompt" rendered))
+          (should-not (member "second answer" rendered))
+          (should (member "Agent> third prompt" rendered))
+          (should (member "third answer" rendered)))))))
+
 (ert-deftest agent-shell--stream-render-flushes-on-session-push-end-test ()
   "A pushed turn's pending text renders before the next turn starts.
 
@@ -6868,12 +6918,15 @@ Returns the resulting buffer string, with the live prompt trailing."
                       ((symbol-function 'agent-shell--effective-restore-verbosity)
                        (lambda (_state) 'last))
                       ((symbol-function 'agent-shell--replay-turn)
-                       (lambda (state _turn)
-                         (should-not (shell-maker--should-auto-scroll-p))
-                         (let ((inhibit-read-only t))
-                           (goto-char (point-max))
-                           (insert "Claude> replayed"))
-                         (map-put! state :last-entry-type last-entry-type))))
+                       (lambda (state turn)
+                         ;; An empty turn dispatches nothing, as the real
+                         ;; replay of a skipped turn's session state may.
+                         (when turn
+                           (should-not (shell-maker--should-auto-scroll-p))
+                           (let ((inhibit-read-only t))
+                             (goto-char (point-max))
+                             (insert "Claude> replayed"))
+                           (map-put! state :last-entry-type last-entry-type)))))
               ;; A live prompt awaiting input, emitted the way shell-maker
               ;; emits it before the load completes, so `comint-last-prompt'
               ;; and the process mark start out where a real shell leaves
@@ -8773,6 +8826,146 @@ and its value returned."
       (when (process-live-p fake-process)
         (delete-process fake-process))
       (kill-buffer buffer))))
+
+(cl-defun agent-shell-tests--window-start-after-growing-above (&key follow-output)
+  "Return the window start before and after output grows above it.
+
+Shows two blocks, starts the window at the second, then appends to the
+first, with `shell-maker--should-auto-scroll-p' returning FOLLOW-OUTPUT.
+Returns an alist like:
+
+  ((:before . 3021) (:after . 3033))"
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (agent-shell--update-fragment
+        :state agent-shell--state
+        :block-id "history"
+        :body "history"
+        :expanded t)
+       (agent-shell--update-fragment
+        :state agent-shell--state
+        :block-id "tail"
+        :body (mapconcat (lambda (line)
+                           (format "tail line %03d" line))
+                         (number-sequence 0 100)
+                         "\n")
+        :expanded t)
+       (goto-char (point-max))
+       (set-window-start (selected-window)
+                         (save-excursion
+                           (goto-char (point-min))
+                           (search-forward "tail line 000")
+                           (line-beginning-position))
+                         t)
+       (let ((before (window-start)))
+         (cl-letf (((symbol-function 'shell-maker--should-auto-scroll-p)
+                    (lambda () follow-output)))
+           (agent-shell--update-fragment
+            :state agent-shell--state
+            :block-id "history"
+            :body " grows"
+            :append t))
+         (list (cons :before before)
+               (cons :after (window-start)))))
+     :busy t)))
+
+(ert-deftest agent-shell-update-fragment-followed-window-keeps-shifted-start-test ()
+  "Output growing above a followed window does not pull it back.
+Restoring the old numeric `window-start' would fight shell-maker's tail
+following and make the window jump."
+  (let ((starts (agent-shell-tests--window-start-after-growing-above
+                 :follow-output t)))
+    (should (> (map-elt starts :after) (map-elt starts :before)))))
+
+(ert-deftest agent-shell-update-fragment-scrolled-window-restores-start-test ()
+  "Output growing above a scrolled-back window leaves it where it was.
+Point can remain at end while wheel scrolling moves the live end out of
+view, so `eobp' alone must not decide."
+  (let ((starts (agent-shell-tests--window-start-after-growing-above)))
+    (should (= (map-elt starts :after) (map-elt starts :before)))))
+
+(cl-defun agent-shell-tests--point-and-mark-after-update (&key point-at mark-at update)
+  "Return the text at point and mark after a fragment update.
+
+Shows a \"history\" block of numbered lines with \"typed input\" at the
+prompt, puts point and mark at the starts of the POINT-AT and MARK-AT
+strings, then calls UPDATE with no arguments in the shell buffer.
+Returns the eight characters at each, like:
+
+  ((:point . \"line 025\") (:mark . \"typed in\"))"
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (agent-shell--update-fragment
+        :state agent-shell--state
+        :block-id "history"
+        :body (mapconcat (lambda (line)
+                           (format "line %03d" line))
+                         (number-sequence 0 50)
+                         "\n")
+        :expanded t)
+       (goto-char (point-max))
+       (insert "typed input")
+       (set-mark (save-excursion
+                   (goto-char (point-min))
+                   (search-forward mark-at)
+                   (match-beginning 0)))
+       (goto-char (point-min))
+       (search-forward point-at)
+       (goto-char (match-beginning 0))
+       (funcall update)
+       (list (cons :point (buffer-substring-no-properties
+                           (point) (min (point-max) (+ (point) 8))))
+             (cons :mark (buffer-substring-no-properties
+                          (mark t) (min (point-max) (+ (mark t) 8)))))))))
+
+(ert-deftest agent-shell-update-fragment-keeps-point-and-mark-in-typed-input-test ()
+  "Output landing above the prompt carries point and mark down with input."
+  (should (equal (agent-shell-tests--point-and-mark-after-update
+                  :point-at "input"
+                  :mark-at "typed"
+                  :update (lambda ()
+                            (agent-shell--update-fragment
+                             :state agent-shell--state
+                             :block-id "more"
+                             :body "new output"
+                             :expanded t)))
+                 '((:point . "input")
+                   (:mark . "typed in")))))
+
+(ert-deftest agent-shell-update-fragment-keeps-point-and-mark-in-replaced-block-test ()
+  "Replacing a block's body leaves point and mark on the text they were on."
+  (should (equal (agent-shell-tests--point-and-mark-after-update
+                  :point-at "line 025"
+                  :mark-at "line 030"
+                  :update (lambda ()
+                            (agent-shell--update-fragment
+                             :state agent-shell--state
+                             :block-id "history"
+                             :body (mapconcat (lambda (line)
+                                                (format "line %03d" line))
+                                              (number-sequence 0 50)
+                                              "\n")
+                             :expanded t)))
+                 '((:point . "line 025")
+                   (:mark . "line 030")))))
+
+(ert-deftest agent-shell-update-fragment-keeps-point-and-mark-in-appended-block-test ()
+  "Appending to a block leaves point and mark on the text they were on."
+  (should (equal (agent-shell-tests--point-and-mark-after-update
+                  :point-at "line 025"
+                  :mark-at "line 030"
+                  :update (lambda ()
+                            (agent-shell--update-fragment
+                             :state agent-shell--state
+                             :block-id "history"
+                             :body "\nline 051"
+                             :append t)))
+                 '((:point . "line 025")
+                   (:mark . "line 030")))))
 
 (ert-deftest agent-shell--prompt-queue-process-next-merges-test ()
   "All queued prompts are submitted together as one prompt."
@@ -10878,6 +11071,77 @@ project, in which case it starts in that project's root."
                                (agent-shell--start :config config))
                              project-dir)))))
       (kill-buffer shell)
+      (delete-directory shell-dir t)
+      (delete-directory project-dir t))))
+
+(ert-deftest agent-shell--shell-buffer-from-shell-in-switched-project-test ()
+  "Test that a shell looked up from a shell is in a switched-to project.
+
+From within a shell, `agent-shell--shell-buffer' returns that shell,
+unless `project-switch-project' is running the command for another
+project, in which case it returns that project's shell, or nil when
+it has none."
+  (let* ((shell-dir (file-name-as-directory (make-temp-file "shell-" t)))
+         (project-dir (file-name-as-directory (make-temp-file "project-" t)))
+         (empty-dir (file-name-as-directory (make-temp-file "empty-" t)))
+         (shell (agent-shell-tests--make-started-shell "started-shell" shell-dir))
+         (project-shell (agent-shell-tests--make-started-shell
+                         "project-shell" project-dir)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-buffers)
+                   (lambda () (list shell project-shell))))
+          (make-directory (expand-file-name ".git" project-dir))
+          (make-directory (expand-file-name ".git" empty-dir))
+          (with-current-buffer shell
+            (setq major-mode 'agent-shell-mode)
+            (should (eq (agent-shell--shell-buffer :no-create t) shell))
+            (let ((project-current-directory-override project-dir))
+              (should (eq (agent-shell--shell-buffer :no-create t)
+                          project-shell)))
+            (let ((project-current-directory-override empty-dir))
+              (should-not (agent-shell--shell-buffer :no-create t
+                                                     :no-error t)))))
+      (kill-buffer shell)
+      (kill-buffer project-shell)
+      (delete-directory shell-dir t)
+      (delete-directory project-dir t)
+      (delete-directory empty-dir t))))
+
+(ert-deftest agent-shell--dwim-from-shell-in-switched-project-test ()
+  "Test that `agent-shell' in a shell toggles it only outside a project switch.
+
+While `project-switch-project' is running the command for a project,
+`agent-shell--dwim' displays that project's shell instead of toggling
+the shell it was run from."
+  (let* ((shell-dir (file-name-as-directory (make-temp-file "shell-" t)))
+         (project-dir (file-name-as-directory (make-temp-file "project-" t)))
+         (shell (agent-shell-tests--make-started-shell "started-shell" shell-dir))
+         (project-shell (agent-shell-tests--make-started-shell
+                         "project-shell" project-dir))
+         (agent-shell-prefer-viewport-interaction nil)
+         (agent-shell-context-sources nil)
+         (toggled nil)
+         (displayed nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-buffers)
+                   (lambda () (list shell project-shell)))
+                  ((symbol-function 'agent-shell-toggle)
+                   (lambda () (setq toggled t)))
+                  ((symbol-function 'agent-shell--display-and-insert-context)
+                   (lambda (buffer _text) (setq displayed buffer))))
+          (make-directory (expand-file-name ".git" project-dir))
+          (with-current-buffer shell
+            (setq major-mode 'agent-shell-mode)
+            (agent-shell--dwim)
+            (should toggled)
+            (should-not displayed)
+            (setq toggled nil)
+            (let ((project-current-directory-override project-dir))
+              (agent-shell--dwim))
+            (should-not toggled)
+            (should (eq displayed project-shell))))
+      (kill-buffer shell)
+      (kill-buffer project-shell)
       (delete-directory shell-dir t)
       (delete-directory project-dir t))))
 

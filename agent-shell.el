@@ -4,10 +4,10 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 0.99.3
+;; Version: 0.99.5
 ;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.20.1"))
 
-(defconst agent-shell--version "0.99.3")
+(defconst agent-shell--version "0.99.5")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
@@ -74,6 +74,7 @@
 (require 'agent-shell-cursor)
 (require 'agent-shell-deepseek)
 (require 'agent-shell-devcontainer)
+(require 'agent-shell-devin)
 (require 'agent-shell-diff)
 (require 'agent-shell-dnd)
 (require 'agent-shell-elicitation)
@@ -880,6 +881,7 @@ example filtering them.  See `agent-shell-agent-configs'."
         #'agent-shell-openai-make-codex-config
         #'agent-shell-cursor-make-agent-config
         #'agent-shell-deepseek-make-agent-config
+        #'agent-shell-devin-make-agent-config
         #'agent-shell-droid-make-agent-config
         #'agent-shell-github-make-copilot-config
         #'agent-shell-google-make-gemini-config
@@ -972,6 +974,7 @@ behavior explicitly."
                  (const :tag "Copilot" copilot)
                  (const :tag "Cursor" cursor)
                  (const :tag "DeepSeek" deepseek)
+                 (const :tag "Devin" devin)
                  (const :tag "Droid" droid)
                  (const :tag "Gemini CLI" gemini-cli)
                  (const :tag "Goose" goose)
@@ -1507,6 +1510,7 @@ offers to steer the most recently queued prompt.
 This owns the `agent-shell-submit' name because shell-maker's
 per-start aliasing is disabled (see the `:alias-commands nil' call in
 `agent-shell--start')."
+  (declare (modes agent-shell-mode))
   (interactive "P")
   (unless (derived-mode-p 'agent-shell-mode)
     (user-error "Not in an agent shell"))
@@ -1596,6 +1600,7 @@ handles viewport mode detection, existing shell reuse, and project context."
     (error ":new-shell and :switch-to-shell are mutually exclusive"))
   (if agent-shell-prefer-viewport-interaction
       (if (and (not new-shell)
+               (not project-current-directory-override)
                (or (derived-mode-p 'agent-shell-viewport-view-mode)
                    (derived-mode-p 'agent-shell-viewport-edit-mode)))
           (agent-shell-toggle)
@@ -1636,7 +1641,10 @@ handles viewport mode detection, existing shell reuse, and project context."
                   (text (agent-shell--context :shell-buffer shell-buffer)))
              (agent-shell--display-and-insert-context shell-buffer text)))
           (t
-           (if (derived-mode-p 'agent-shell-mode)
+           (if (and (derived-mode-p 'agent-shell-mode)
+                    ;; A project chosen with `project-switch-project'
+                    ;; outranks the shell it was chosen from.
+                    (not project-current-directory-override))
                (let* ((shell-buffer (agent-shell--shell-buffer :no-create t))
                       (text (agent-shell--context :shell-buffer shell-buffer)))
                  (agent-shell-toggle)
@@ -2557,6 +2565,7 @@ Structure the shell draws as chrome becomes headings: a turn opens
 underneath.  See `agent-shell--buffer-markdown-substring'.
 
 Interactively, operates on the active region."
+  (declare (modes agent-shell-mode))
   (interactive "r")
   (kill-new (agent-shell--buffer-markdown-substring beg end))
   (setq deactivate-mark t)
@@ -2568,6 +2577,8 @@ Interactively, operates on the active region."
 Rendered links show only their title; this recovers the target URL
 from the `agent-shell-markdown-url' text property the renderer leaves
 behind.  Signals a `user-error' when point is not on a link."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (if-let* ((url (agent-shell-markdown-link-url-at-point pos)))
       (progn
@@ -2580,6 +2591,8 @@ behind.  Signals a `user-error' when point is not on a link."
 
 Copies the code without its fences or language label.  Signals a
 `user-error' when point is not on a rendered code block body."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (if-let* ((body (agent-shell-markdown-source-block-at-point pos)))
       (progn
@@ -5395,8 +5408,7 @@ variable (see makunbound)"))
                                           ;; A project chosen with
                                           ;; `project-switch-project' outranks
                                           ;; the shell it was chosen from.
-                                          (if (bound-and-true-p
-                                               project-current-directory-override)
+                                          (if project-current-directory-override
                                               (agent-shell--new-shell-cwd)
                                             (agent-shell-cwd)))))
                               ;; `shell-maker-start-v2' would otherwise quietly
@@ -5861,9 +5873,11 @@ with GROUP-EXPANDED as the group's initial fold state."
               ((with-current-buffer viewport-buffer
                  (derived-mode-p 'agent-shell-viewport-view-mode))))
     (with-current-buffer viewport-buffer
-      (let ((buffer-undo-list t)
-            (inhibit-read-only t)
-            (auto-scroll (shell-maker--should-auto-scroll-p)))
+      (let* ((buffer-undo-list t)
+             (inhibit-read-only t)
+             (auto-scroll (shell-maker--should-auto-scroll-p))
+             (window (get-buffer-window (current-buffer)))
+             (saved-window-start (and window (window-start window))))
         (when-let* ((range (agent-shell-ui-update-fragment
                             (agent-shell-ui-make-fragment-model
                              :namespace-id (or namespace-id
@@ -5911,7 +5925,13 @@ with GROUP-EXPANDED as the group's initial fold state."
                                               :external-renderers nil
                                               :complete t))))
           (when auto-scroll
-            (goto-char (point-max)))))))
+            (goto-char (point-max))))
+        ;; Rerendering displaces the window's start marker, so restore it
+        ;; for a reader scrolled back.  While following, output growing
+        ;; above it legitimately moves it, and restoring would make the
+        ;; window jump (see #964).
+        (when (and window (not auto-scroll))
+          (set-window-start window saved-window-start t)))))
   (with-current-buffer (map-elt state :buffer)
     (unless (and (derived-mode-p 'agent-shell-mode)
                  (equal (current-buffer)
@@ -5920,18 +5940,24 @@ with GROUP-EXPANDED as the group's initial fold state."
     (let* ((buffer-undo-list t)
            (window (get-buffer-window (current-buffer)))
            (auto-scroll (eobp))
-           ;; Use a marker to ensure point restoration
-           ;; lands point after the inserted text.
-           (saved-point (copy-marker (point)))
-           (saved-mark (mark t))
-           (saved-mark-active mark-active)
-           (saved-window-start (and window (window-start window)))
+           ;; Unlike `auto-scroll', also nil when the user scrolled the
+           ;; window back while leaving point at the end.
+           (follow-output (shell-maker--should-auto-scroll-p))
            ;; Land the content above the active prompt.  Falls back to the
            ;; normal in-line path when no live prompt sits at the buffer
            ;; end, which only happens with the persistent prompt off: with
            ;; it on, `agent-shell--live-prompt-start' signals instead.
            (late-prompt-start (and above-last-prompt
-                                   (agent-shell--live-prompt-start))))
+                                   (agent-shell--live-prompt-start)))
+           (saved-point (agent-shell--position-for-restore
+                         :position (point)
+                         :prompt-start late-prompt-start))
+           (saved-mark (and (mark t)
+                            (agent-shell--position-for-restore
+                             :position (mark t)
+                             :prompt-start late-prompt-start)))
+           (saved-mark-active mark-active)
+           (saved-window-start (and window (window-start window))))
       (agent-shell--with-buffer-narrowed-to late-prompt-start
         (shell-maker-with-auto-scroll-edit
          (when-let* ((range (agent-shell-ui-update-fragment
@@ -6011,10 +6037,15 @@ with GROUP-EXPANDED as the group's initial fold state."
         (goto-char saved-point)
         (when saved-mark
           (set-marker (mark-marker) saved-mark))
-        (setq mark-active saved-mark-active)
-        (when window
-          (set-window-start window saved-window-start t)))
-      (set-marker saved-point nil))
+        (setq mark-active saved-mark-active))
+      ;; Same as the viewport above: restore for a reader scrolled
+      ;; back, never while following (see #964).
+      (when (and window (not follow-output))
+        (set-window-start window saved-window-start t))
+      (when (markerp saved-point)
+        (set-marker saved-point nil))
+      (when (markerp saved-mark)
+        (set-marker saved-mark nil)))
     ;; Rendering above the prompt pushed any unsubmitted input down, so the
     ;; undo entries recorded for it now point at the shifted-down text.
     ;; Runs outside the `buffer-undo-list' binding above, which would
@@ -6249,6 +6280,8 @@ In a rendered markdown table that's its first cell, whichever cell
 `backward-up-list' is to a list.  Anywhere else it runs
 `backward-up-list' itself, leaving the key its usual meaning while
 composing a prompt."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (if-let* ((position (agent-shell-markdown-table--first-cell (point))))
       (goto-char position)
@@ -7224,7 +7257,6 @@ FUNCTION."
 
 (defun agent-shell--display-buffer (shell-buffer)
   "Toggle agent SHELL-BUFFER display."
-  (interactive)
   (if (get-buffer-window shell-buffer)
       (select-window (get-buffer-window shell-buffer))
     (select-window (display-buffer shell-buffer agent-shell-display-action))))
@@ -8655,6 +8687,27 @@ out.  Returns nil when nothing was buffered."
   (dolist (notification turn)
     (agent-shell--on-notification :state state :acp-notification notification)))
 
+(defun agent-shell--session-turns-keep (turns update-types)
+  "Return TURNS' notifications whose `sessionUpdate' is in UPDATE-TYPES.
+
+Notifications come back as one list, in arrival order.  For TURNS
+holding notifications of these `sessionUpdate' kinds (each NAME below
+stands for the full notification):
+
+  ((user_message_chunk available_commands_update)
+   (agent_message_chunk usage_update))
+
+and UPDATE-TYPES \='(\"available_commands_update\" \"usage_update\"),
+returns:
+
+  (available_commands_update usage_update)"
+  (seq-filter (lambda (notification)
+                (member (map-nested-elt notification '(params update sessionUpdate))
+                        update-types))
+              ;; Flatten TURNS
+              ;;   ((n1 n2) (n3) (n4 n5)) -> (n1 n2 n3 n4 n5)
+              (apply #'append turns)))
+
 (defun agent-shell--render-pending-restore (state)
   "Replay buffered prompt turns in STATE's pending-restore.
 
@@ -8668,6 +8721,9 @@ Honors `agent-shell-session-restore-verbosity':
           distinct from the first).
 
   `full': replays every buffered turn in chronological order.
+
+Turns `last' and `first-last' leave out still apply their session
+state (commands, mode, config options, usage and title).
 
 Notifications are dispatched through `agent-shell--on-notification'
 so they render as they would during a live turn.  Clears the
@@ -8712,9 +8768,24 @@ pending-restore state once replay completes."
                           :block-id "restore_truncated_history"
                           :body (agent-shell--make-boxed-message
                                  :text "Note: truncated history (last only)")))
+                       ;; Turns left out may still carry session state (say the
+                       ;; slash commands of an `available_commands_update').
+                       ;; Apply only those known state updates, so nothing with
+                       ;; wider side effects runs for a turn left out.
+                       (agent-shell--replay-turn
+                        state (agent-shell--session-turns-keep
+                               (butlast prompt-turns)
+                               '("available_commands_update" "current_mode_update"
+                                 "config_option_update" "usage_update" "session_info_update")))
                        (agent-shell--replay-turn state (car (last prompt-turns))))
                       ('first-last
                        (agent-shell--replay-turn state (car prompt-turns))
+                       ;; As with `last', apply the middle turns' session state.
+                       (agent-shell--replay-turn
+                        state (agent-shell--session-turns-keep
+                               (butlast (cdr prompt-turns))
+                               '("available_commands_update" "current_mode_update"
+                                 "config_option_update" "usage_update" "session_info_update")))
                        (when (> count 2)
                          (agent-shell--update-bootstrapping-fragment
                           :state state
@@ -9897,6 +9968,9 @@ Resolution order:
 4. If there are shells in current project, return the first one found.
 5. Otherwise, ask user to pick one.
 
+While `project-switch-project' runs the command for a project, steps 2
+and 3 are skipped and step 4 looks in that project.
+
 When NO-CREATE is nil (default), prompt to create a new shell if none exists.
 When NO-CREATE is non-nil, return existing shell or nil/error if none exists.
 When NO-ERROR is non-nil, return nil instead of raising an error.
@@ -9906,12 +9980,19 @@ Returns a buffer object or nil."
          ;; and reused when creating one (which only happens after that), since
          ;; `agent-shell-cwd-function' may be expensive or interactive.
          (cwd nil)
-         (shell-buffer (or (agent-shell-viewport--shell-buffer
-                            (or viewport-buffer (current-buffer)))
-                           (if (derived-mode-p 'agent-shell-mode)
+         ;; A project chosen with `project-switch-project' outranks the
+         ;; shell or viewport it was chosen from.
+         (shell-buffer (or (when (or viewport-buffer
+                                     (not project-current-directory-override))
+                             (agent-shell-viewport--shell-buffer
+                              (or viewport-buffer (current-buffer))))
+                           (if (and (not project-current-directory-override)
+                                    (derived-mode-p 'agent-shell-mode))
                                (current-buffer)
                              (seq-first (agent-shell-project-buffers
-                                         (setq cwd (agent-shell-cwd))))))))
+                                         (setq cwd (if project-current-directory-override
+                                                       (agent-shell--new-shell-cwd)
+                                                     (agent-shell-cwd)))))))))
     (if shell-buffer
         shell-buffer
       (if no-create
@@ -10339,6 +10420,7 @@ Otherwise, invoke `yank' with ARG as usual.
 
 Needs external utilities.  See `agent-shell-clipboard-image-handlers'
 for details."
+  (declare (modes agent-shell-mode))
   (interactive "*P")
   (if-let* (((window-system))
             (screenshots-dir (agent-shell--dot-subdir "screenshots"))
@@ -12095,7 +12177,9 @@ with ON-SUCCESS function."
     ("C" "Interrupt" agent-shell-interrupt :transient t)]
    ["Shell"
     ("b" "Toggle" agent-shell-toggle :transient t)
-    ("N" "New shell" agent-shell-new-shell)]])
+    ("N" "New shell" agent-shell-new-shell)]]
+  (interactive nil agent-shell-mode)
+  (transient-setup 'agent-shell-help-menu))
 
 ;;; Transcript
 
@@ -12369,6 +12453,7 @@ ephemeral status such as the pending prompt queue."
   "Narrow to the last COUNT navigatable blocks in the current buffer.
 The buffer must be an `agent-shell-mode' buffer.  Narrow from the
 start of the COUNTth-from-last navigatable block to `point-max'."
+  (declare (modes agent-shell-mode))
   (interactive "P")
   (unless (derived-mode-p 'agent-shell-mode)
     (error "Not in an agent-shell buffer"))
