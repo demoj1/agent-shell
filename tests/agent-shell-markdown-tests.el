@@ -4218,6 +4218,27 @@ returns (agent-shell-markdown-table agent-shell-markdown-table-zebra)."
     (should (eq (char-after) ?2))
     (should-error (agent-shell-markdown-table-next-cell) :type 'user-error)))
 
+(ert-deftest agent-shell-markdown-table-cell-at-point-returns-whole-cell ()
+  ;; A wrapped cell yields its whole text from any of its lines, padding
+  ;; included, and borders yield nothing.
+  (let ((agent-shell-markdown-table-max-width-fraction 1.0))
+    (cl-letf (((symbol-function 'agent-shell-markdown--display-width)
+               (lambda (&optional _window) 30)))
+      (with-temp-buffer
+        (insert "| A | B |
+|---|---|
+| **short** | this is a much longer description |
+")
+        (agent-shell-markdown-replace-markup)
+        (goto-char (point-min))
+        (search-forward "short")
+        (should (equal (agent-shell-markdown-table-cell-at-point) "short"))
+        (search-forward "description")
+        (should (equal (agent-shell-markdown-table-cell-at-point)
+                       "this is a much longer description"))
+        (end-of-line)
+        (should-not (agent-shell-markdown-table-cell-at-point (1- (point))))))))
+
 (ert-deftest agent-shell-markdown-table-previous-cell-walks-cells-in-reverse ()
   (with-temp-buffer
     (insert "| A | B |
@@ -5318,6 +5339,30 @@ Text/navigable files open in Emacs; binary files open externally."
       (delete-file binary)
       (delete-directory dir))))
 
+(ert-deftest agent-shell-markdown--open-local-link-image-test ()
+  "Test `agent-shell-markdown--open-local-link' opens images in Emacs.
+Only when Emacs can display them, otherwise they open externally."
+  (let ((image (make-temp-file "agent-shell-ol-image" nil ".png"))
+        (action nil))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'binary))
+            (with-temp-file image (insert "\x89PNG\r\n\x1a\n\0\0")))
+          (cl-letf (((symbol-function 'agent-shell-markdown--open-externally)
+                     (lambda (f) (setq action (cons 'external f))))
+                    ((symbol-function 'image-supported-file-p)
+                     (lambda (f) (when (string-suffix-p ".png" f) 'png)))
+                    (agent-shell-markdown-open-file-function
+                     (lambda (path) (setq action (cons 'in-emacs path)) nil)))
+            (cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t)))
+              (should (agent-shell-markdown--open-local-link (concat "file://" image))))
+            (should (equal action (cons 'in-emacs image)))
+            (setq action nil)
+            (cl-letf (((symbol-function 'display-images-p) #'ignore))
+              (should (agent-shell-markdown--open-local-link (concat "file://" image))))
+            (should (equal action (cons 'external image)))))
+      (delete-file image))))
+
 (ert-deftest agent-shell-markdown--parse-local-link-lines-test ()
   "Test `agent-shell-markdown--parse-local-link' reads lines and ranges.
 
@@ -5860,10 +5905,17 @@ middle
     ;; Point on the body returns the code without fences or label.
     (should (equal (agent-shell-markdown-source-block-at-point (1- (point)))
                    "def foo():\n    return 1"))
-    ;; The language label above the body is not the body.
+    ;; The label and the padding lines around it resolve to the same body.
     (goto-char (point-min))
     (search-forward "⧉")
-    (should-not (agent-shell-markdown-source-block-at-point (1- (point))))))
+    (should (equal (agent-shell-markdown-source-block-at-point (1- (point)))
+                   "def foo():\n    return 1"))
+    (should (equal (agent-shell-markdown-source-block-at-point (1+ (point)))
+                   "def foo():\n    return 1"))
+    (should (equal (agent-shell-markdown-source-block-at-point (point-min))
+                   "def foo():\n    return 1"))
+    ;; Past the panel there is no block.
+    (should-not (agent-shell-markdown-source-block-at-point (point-max)))))
 
 (defun agent-shell-markdown-tests--first-file-reference (text)
   "Return the first bare `path:line' reference found in TEXT, or nil.
