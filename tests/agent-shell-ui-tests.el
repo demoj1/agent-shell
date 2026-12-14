@@ -5,6 +5,43 @@
 
 ;;; Code:
 
+(ert-deftest agent-shell-ui-block-range-local-test ()
+  "Resolve only the requested block, even with repeated IDs and split states."
+  (with-temp-buffer
+    (let ((state '((:qualified-id . "id"))))
+      (insert (propertize "old" 'agent-shell-ui-state state)
+              "\n"
+              (propertize "ab" 'agent-shell-ui-state state)
+              (propertize "cd" 'agent-shell-ui-state (cons '(:collapsed . t) state))
+              "\n"
+              (propertize "x" 'agent-shell-ui-state state)))
+    (dolist (origin '(1 4 5 8 10 11))
+      (goto-char origin)
+      (dolist (pos '(5 6 7 8))
+        (should (equal (agent-shell-ui--block-range :position pos)
+                       '((:start . 5) (:end . 9)))))
+      (should (equal (agent-shell-ui--block-range :position 10)
+                     '((:start . 10) (:end . 11))))
+      (should-not (agent-shell-ui--block-range :position 9))
+      (should (= (point) origin)))
+    (narrow-to-region 6 8)
+    (goto-char 7)
+    (should (equal (agent-shell-ui--block-range) '((:start . 6) (:end . 8))))))
+
+(ert-deftest agent-shell-ui-block-range-skips-history-test ()
+  "A collapsed group's child lookup never visits an earlier block."
+  (with-temp-buffer
+    (insert (propertize "history" 'agent-shell-ui-state '((:qualified-id . "other"))) "\n")
+    (let ((start (point))
+          (previous (symbol-function 'previous-single-property-change)))
+      (insert (propertize "new" 'agent-shell-ui-state '((:qualified-id . "new"))))
+      (goto-char start)
+      (cl-letf (((symbol-function 'previous-single-property-change)
+                 (lambda (pos prop &rest args)
+                   (when (eq prop 'agent-shell-ui-state) (should (> pos start)))
+                   (apply previous pos prop args))))
+        (should (= (map-elt (agent-shell-ui--block-range) :start) start))))))
+
 (ert-deftest agent-shell-ui-create-new-fragment-preserves-existing-test ()
   "Creating a fragment with a reused ID preserves the earlier fragment."
   (with-temp-buffer

@@ -3823,13 +3823,14 @@ Clears STATE's `:expanded-activity-group'."
             :data (list (cons :tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                         (cons :tool-call (map-nested-elt state (list :tool-calls (map-nested-elt acp-notification '(params update toolCallId)))))
                         (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
-           (let ((tool-call-labels (agent-shell-make-tool-call-label
-                                    state (map-nested-elt acp-notification '(params update toolCallId))))
-                 (group-id (agent-shell--activity-group-id
-                            state (map-nested-elt acp-notification '(params update toolCallId)))))
+           (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
+                  (tool-call-labels (agent-shell-make-tool-call-label state tool-call-id))
+                  (tool-newly-grouped (not (map-nested-elt state (list :tool-calls tool-call-id :group-id))))
+                  (group-id (agent-shell--activity-group-id state tool-call-id)))
              (agent-shell--update-fragment
               :state state
-              :block-id (map-nested-elt acp-notification '(params update toolCallId))
+              :block-id tool-call-id
+              :create-new (and (agent-shell--active-requests-p state) tool-newly-grouped)
               :label-left (map-elt tool-call-labels :status)
               :label-right (map-elt tool-call-labels :title)
               :group-id group-id
@@ -4059,7 +4060,10 @@ Clears STATE's `:expanded-activity-group'."
             :data (list (cons :tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                         (cons :tool-call (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)))))
                         (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
-           (let* ((diffs (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :diffs)))
+           (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
+                  (tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
+                  (status (map-nested-elt acp-notification '(params update status)))
+                  (diffs (map-elt tool-call :diffs))
                   (output (concat
                            "\n\n"
                            (agent-shell--tool-call-update-output-markdown
@@ -4070,40 +4074,25 @@ Clears STATE's `:expanded-activity-group'."
                               (if diff-text
                                   (concat output "\n\n" diff-text)
                                 output)))
-                  ;; Whether this update introduces a new tool call rather than
-                  ;; editing an earlier one in place.  Captured before the
-                  ;; group-id helper assigns a group, so an in-place update
-                  ;; does not look new.
-                  (tool-newly-grouped
-                   (not (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :group-id)))))
-             ;; Log tool call to transcript when completed or failed
-             (when (and (map-nested-elt acp-notification '(params update status))
-                        (member (map-nested-elt acp-notification '(params update status)) '("completed" "failed")))
+                  ;; Capture this before assigning a group to the first update.
+                  (tool-newly-grouped (not (map-elt tool-call :group-id))))
+             (when (member status '("completed" "failed"))
                (agent-shell--append-transcript
                 :text (agent-shell--make-transcript-tool-call-entry
-                       :status (map-nested-elt acp-notification '(params update status))
-                       :title (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :title))
-                       :kind (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :kind))
-                       :description (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :description))
-                       :command (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :command))
+                       :status status
+                       :title (map-elt tool-call :title)
+                       :kind (map-elt tool-call :kind)
+                       :description (map-elt tool-call :description)
+                       :command (map-elt tool-call :command)
                        :parameters (agent-shell--extract-tool-parameters
-                                    (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :raw-input)))
+                                    (map-elt tool-call :raw-input))
                        :output body-text)
-                :file-path agent-shell--transcript-file))
-             ;; Hide permission after sending response.
-             ;; Status is completed or failed so the user
-             ;; likely selected one of: accepted/rejected/always.
-             ;; Remove stale permission dialog.
-             (when (member (map-nested-elt acp-notification '(params update status))
-                           '("completed" "failed"))
-               ;; block-id must be the same as the one used as
-               ;; agent-shell--update-fragment param by "session/request_permission".
-               (agent-shell--delete-fragment :state state :block-id (format "permission-%s" (map-nested-elt acp-notification '(params update toolCallId)))))
-             (let* ((tool-call-labels (agent-shell-make-tool-call-label state (map-nested-elt acp-notification '(params update toolCallId))))
-                    (group-id (agent-shell--activity-group-id
-                               state (map-nested-elt acp-notification '(params update toolCallId))))
-                    (tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
-                    (saved-command (map-nested-elt state `(:tool-calls ,tool-call-id :command)))
+                :file-path agent-shell--transcript-file)
+               (when (map-elt tool-call :permission-request-id)
+                 (agent-shell--delete-fragment :state state :block-id (format "permission-%s" tool-call-id))))
+             (let* ((tool-call-labels (agent-shell-make-tool-call-label state tool-call-id))
+                    (group-id (agent-shell--activity-group-id state tool-call-id))
+                    (saved-command (map-elt tool-call :command))
                     ;; Prepend fenced command to body for Bash-like
                     ;; tools.
                     (command-block (when saved-command
@@ -4117,8 +4106,8 @@ Clears STATE's `:expanded-activity-group'."
                     ;; their parameters baked into the title, so we
                     ;; only render parameters for non-standard tools
                     ;; like MCP calls.
-                    (tool-call-kind (map-nested-elt state `(:tool-calls ,tool-call-id :kind)))
-                    (saved-input (map-nested-elt state `(:tool-calls ,tool-call-id :raw-input)))
+                    (tool-call-kind (map-elt tool-call :kind))
+                    (saved-input (map-elt tool-call :raw-input))
                     ;; A questionnaire's input is the questions themselves,
                     ;; which the tool call's own `content' already spells out
                     ;; in prose, so dumping it as JSON only repeats it.
@@ -4131,7 +4120,8 @@ Clears STATE's `:expanded-activity-group'."
                                     (agent-shell--format-tool-call-input saved-input)))))
                (agent-shell--update-fragment
                 :state state
-                :block-id (map-nested-elt acp-notification '(params update toolCallId))
+                :block-id tool-call-id
+                :create-new (and (agent-shell--active-requests-p state) tool-newly-grouped)
                 :label-left (map-elt tool-call-labels :status)
                 :label-right (map-elt tool-call-labels :title)
                 :group-id group-id

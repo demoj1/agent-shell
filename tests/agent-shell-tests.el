@@ -8152,6 +8152,59 @@ agent activity), while an `agent_message_chunk' starts a fresh group."
         (agent-shell--collapse-expanded-activity-group state)
         (should-not collapsed)))))
 
+(ert-deftest agent-shell-tool-block-first-notification-test ()
+  "Skip history only for the first notification of a tool in a live turn."
+  (let ((state (agent-shell--make-state))
+        flags)
+    (map-put! state :active-requests t)
+    (cl-letf (((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args) (push (plist-get args :create-new) flags)))
+              ((symbol-function 'agent-shell--refresh-activity-group-header) #'ignore)
+              ((symbol-function 'agent-shell--sync-activity-group-fold) #'ignore)
+              ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+              ((symbol-function 'agent-shell--emit-event) #'ignore)
+              ((symbol-function 'agent-shell-make-tool-call-label)
+               (lambda (&rest _) '((:status . "running") (:title . "read")))))
+      (dolist (event '(("tool_call" "A") ("tool_call" "A") ("tool_call_update" "A")
+                       ("tool_call_update" "B") ("tool_call" "B") ("tool_call" "late")))
+        (when (equal (cadr event) "late")
+          (map-put! state :active-requests nil))
+        (agent-shell--on-notification
+         :state state
+         :acp-notification
+         `((method . "session/update")
+           (params (update (sessionUpdate . ,(car event))
+                           (toolCallId . ,(cadr event))
+                           (kind . "read") (title . "read") (status . "pending"))))))
+      (should (equal (nreverse flags) '(t nil nil t nil nil))))))
+
+(ert-deftest agent-shell-tool-block-permission-cleanup-test ()
+  "Only look up a permission block when a request is still pending."
+  (with-temp-buffer
+    (let ((state (agent-shell--make-state :buffer (current-buffer)))
+          deleted)
+      (cl-letf (((symbol-function 'agent-shell--delete-fragment)
+                 (lambda (&rest args) (push (plist-get args :block-id) deleted)))
+                ((symbol-function 'agent-shell--update-fragment) #'ignore)
+                ((symbol-function 'agent-shell--refresh-activity-group-header) #'ignore)
+                ((symbol-function 'agent-shell--sync-activity-group-fold) #'ignore)
+                ((symbol-function 'agent-shell--make-tool-call-permission-text) #'ignore)
+                ((symbol-function 'agent-shell--append-transcript) #'ignore)
+                ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+                ((symbol-function 'agent-shell--emit-event) #'ignore)
+                ((symbol-function 'agent-shell-make-tool-call-label) #'ignore))
+        (dolist (status '("completed" "failed"))
+          (dolist (id '("plain" "pending"))
+            (when (equal id "pending")
+              (agent-shell--save-tool-call state id '((:permission-request-id . 42))))
+            (agent-shell--on-notification
+             :state state
+             :acp-notification
+             `((method . "session/update")
+               (params (update (sessionUpdate . "tool_call_update")
+                               (toolCallId . ,id) (status . ,status)))))))
+        (should (equal deleted '("permission-pending" "permission-pending")))))))
+
 (ert-deftest agent-shell--activity-grouping-latest-folds-previous-group-test ()
   "Driving notifications under `latest' folds each group as it is left.
 Groups are created expanded, and a group folds as soon as the agent starts

@@ -688,18 +688,18 @@ When NO-UNDO is non-nil, disable undo recording for this operation."
           (delete-region block-start block-end))))))
 
 (cl-defun agent-shell-ui--block-range (&key position)
-  "Get block range at POSITION if found.  Nil otherwise.
-
-In the form:
-
-  ((start . 1)
-   (end . 3))."
-  (when-let* ((qualified-id (map-elt (get-text-property (or position (point)) 'agent-shell-ui-state) :qualified-id)))
-    (agent-shell-ui--nearest-range-matching-property
-     :property 'agent-shell-ui-state
-     :value qualified-id
-     :predicate (lambda (qualified-id property)
-                  (equal (map-elt property :qualified-id) qualified-id)))))
+  "Return the contiguous block at POSITION or point, or nil outside a block.
+For example, a two-character block at 1 gives ((:start . 1) (:end . 3))."
+  (when-let* ((pos (or position (point)))
+              (id (map-elt (get-text-property pos 'agent-shell-ui-state) :qualified-id)))
+    (let ((start (previous-single-property-change (1+ pos) 'agent-shell-ui-state nil (point-min)))
+          (end (next-single-property-change pos 'agent-shell-ui-state nil (point-max))))
+      ;; Replacing the body can split one block across several state objects.
+      (while (and (> start (point-min)) (agent-shell-ui--block-id-at (1- start) id))
+        (setq start (previous-single-property-change start 'agent-shell-ui-state nil (point-min))))
+      (while (and (< end (point-max)) (agent-shell-ui--block-id-at end id))
+        (setq end (next-single-property-change end 'agent-shell-ui-state nil (point-max))))
+      (list (cons :start start) (cons :end end)))))
 
 (defvar-local agent-shell-ui--block-cache nil
   "Markers for the blocks most recently updated in this buffer.
