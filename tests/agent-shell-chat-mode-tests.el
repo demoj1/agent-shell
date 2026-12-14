@@ -3,6 +3,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'agent-shell-chat-mode)
+(require 'agent-shell-turn-time)
 
 ;;; Code:
 
@@ -1009,6 +1010,71 @@ and relabeling from the last end-of-prompt marker uncovers it."
       (let ((scoped (agent-shell-chat-mode-tests--overlay-snapshot)))
         (agent-shell-chat--relabel)
         (should (equal scoped (agent-shell-chat-mode-tests--overlay-snapshot)))))))
+
+(ert-deftest agent-shell-turn-time-strip-test ()
+  "Removing times preserves the label face and right-aligned task."
+  (let ((name (propertize "Me" 'face 'bold))
+        (suffix (propertize " 14:25" 'agent-shell-turn-time t))
+        (task (propertize " Task" 'agent-shell-label-right t)))
+    (should (eq name (agent-shell-turn-time--strip name)))
+    (should (equal-including-properties
+             (concat name task)
+             (agent-shell-turn-time--strip (concat name suffix task suffix))))))
+
+(ert-deftest agent-shell-turn-time-scoped-relabel-test ()
+  "Streaming updates the last turn and leaves old labels alone."
+  (agent-shell-chat-mode-tests--with-shell
+   (let ((agent-shell-chat-after-relabel-hook '(agent-shell-turn-time--after-relabel))
+         (agent-shell-turn-time--initialized t)
+         (agent-shell-prompt-bar-mode nil)
+         (stamp (time-subtract (current-time) 7200)))
+     (dotimes (_ 2)
+       (let ((start (point)))
+         (agent-shell-chat-mode-tests--prompt "Claude> ")
+         (put-text-property start (1+ start) 'agent-shell-turn-time stamp))
+       (insert "question\n")
+       (agent-shell-chat-mode-tests--marker)
+       (insert "answer\n\n"))
+     (agent-shell-chat-mode-tests--prompt "Claude> ")
+     (agent-shell-chat--relabel)
+     (let* ((marker (agent-shell-chat--last-marker-start))
+            (prompt (agent-shell-chat--prompt-start-before marker))
+            (original (symbol-function 'agent-shell-prompt-ranges))
+            starts)
+       (agent-shell-turn-time--put marker 'agent-shell-turn-time stamp)
+       (agent-shell-turn-time--put marker 'agent-shell-turn-time-duration 61)
+       (save-excursion
+         (goto-char (- (point-max) (length "Claude> ")))
+         (insert "streamed\n\n"))
+       (goto-char (point-min))
+       (cl-letf (((symbol-function 'agent-shell-prompt-ranges)
+                  (lambda () (push (point-min) starts) (funcall original))))
+         (agent-shell-chat--relabel marker))
+       (should (= (point) (point-min)))
+       (should starts)
+       (should (seq-every-p (lambda (start) (= start prompt)) starts))
+       (should-not (buffer-narrowed-p))
+       (let ((partial (agent-shell-chat-mode-tests--overlay-snapshot)))
+         (should (seq-some (lambda (label) (string-match-p "затрачено 1 минута 1 секунда" label))
+                           partial))
+         (agent-shell-chat--relabel)
+         (should (equal partial (agent-shell-chat-mode-tests--overlay-snapshot))))))))
+
+(ert-deftest agent-shell-turn-time-scoped-first-relabel-test ()
+  "The first partial redraw still marks all restored turns as old."
+  (agent-shell-chat-mode-tests--with-shell
+   (let ((agent-shell-chat-after-relabel-hook '(agent-shell-turn-time--after-relabel)))
+     (dotimes (_ 2)
+       (agent-shell-chat-mode-tests--prompt "Claude> ")
+       (insert "question\n")
+       (agent-shell-chat-mode-tests--marker)
+       (insert "answer\n\n"))
+     (agent-shell-chat-mode-tests--prompt "Claude> ")
+     (agent-shell-chat--relabel (agent-shell-chat--last-marker-start))
+     (should (eq (get-text-property (point-min) 'agent-shell-turn-time) 'unknown))
+     (should (eq (get-text-property (agent-shell-chat--last-marker-start)
+                                    'agent-shell-turn-time) 'unknown))
+     (should-not (get-text-property (1- (point-max)) 'agent-shell-turn-time)))))
 
 (ert-deftest agent-shell-chat-schedules-scoped-relabel-test ()
   "Streaming relabels the last turn; earlier changes relabel the whole buffer."

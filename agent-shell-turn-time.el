@@ -111,13 +111,13 @@
       (agent-shell-turn-time--put pos 'agent-shell-turn-time 'unknown))))
 
 (defun agent-shell-turn-time--strip (s)
-  "Return S without the chars of our suffix."
-  (let (acc (i 0) (n (length s)))
-    (while (< i n)
-      (unless (get-text-property i 'agent-shell-turn-time s)
-        (push (substring s i (1+ i)) acc))
-      (setq i (1+ i)))
-    (apply #'concat (nreverse acc))))
+  "Return S without the time suffix, preserving other text properties."
+  (let ((pos 0) start)
+    (while (setq start (text-property-any pos (length s) 'agent-shell-turn-time t s))
+      (let ((end (next-single-property-change start 'agent-shell-turn-time s (length s))))
+        (setq s (concat (substring s 0 start) (substring s end))
+              pos start)))
+    s))
 
 (defun agent-shell-turn-time--decorate (ov anchor property)
   "Append ANCHOR's time and duration to PROPERTY of label overlay OV."
@@ -138,9 +138,10 @@
                                 (concat " · затрачено "
                                         (agent-shell-turn-time--duration dur))))
                       'face 'agent-shell-turn-time-face 'agent-shell-turn-time t)))
-        (overlay-put ov property
-                     (if nl (concat (substring clean 0 nl) suffix (substring clean nl))
-                       (concat clean suffix)))))))
+        (let ((label (if nl (concat (substring clean 0 nl) suffix (substring clean nl))
+                       (concat clean suffix))))
+          (unless (equal-including-properties label (overlay-get ov property))
+            (overlay-put ov property label)))))))
 
 (defun agent-shell-turn-time--label-anchor (ov ranges)
   "Find the prompt or response marker that label OV belongs to among RANGES."
@@ -181,11 +182,16 @@
   "Stamp new prompts and redraw times after chat mode relabels."
   (with-demoted-errors "agent-shell-turn-time: %S"
     (when agent-shell-chat--labeled
-      (unless agent-shell-turn-time--initialized
-        (agent-shell-turn-time--baseline)
-        (setq-local agent-shell-turn-time--initialized t))
-      (agent-shell-turn-time--stamp)
-      (agent-shell-turn-time--render))))
+      (save-excursion
+        (save-restriction
+          (if agent-shell-turn-time--initialized
+              (when-let* ((from agent-shell-chat-relabel-from)
+                          (start (agent-shell-chat--prompt-start-before from)))
+                (narrow-to-region start (point-max)))
+            (agent-shell-turn-time--baseline)
+            (setq-local agent-shell-turn-time--initialized t))
+          (agent-shell-turn-time--stamp)
+          (agent-shell-turn-time--render))))))
 
 (defun agent-shell-turn-time--on-finish (&rest _)
   "Stamp the finished response with its time and submit-to-finish duration.

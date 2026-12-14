@@ -172,6 +172,10 @@ to the background); `:box' t adds a border in the foreground color."
 (defvar agent-shell-chat-after-relabel-hook nil
   "Hook run in a shell buffer after its `Me' and agent labels are redrawn.")
 
+(defvar agent-shell-chat-relabel-from nil
+  "Start marker of a partial redraw, or nil for a full redraw.
+Bound while `agent-shell-chat-after-relabel-hook' runs.")
+
 (defvar-local agent-shell-chat--labeled nil
   "Non-nil once chat labels have been applied to this shell buffer.")
 
@@ -708,10 +712,11 @@ Without FROM, or with no prompt before it, returns them all.
 
 For example, with FROM at the last turn's end-of-prompt marker, returns
 the ranges of that turn's prompt and any prompts after it."
-  (save-restriction
-    (when-let* ((start (and from (agent-shell-chat--prompt-start-before from))))
-      (narrow-to-region start (point-max)))
-    (agent-shell-prompt-ranges)))
+  (save-excursion
+    (save-restriction
+      (when-let* ((start (and from (agent-shell-chat--prompt-start-before from))))
+        (narrow-to-region start (point-max)))
+      (agent-shell-prompt-ranges))))
 
 (defun agent-shell-chat--label-prompts (&optional from)
   "Overlay each prompt run in the current buffer.
@@ -1209,7 +1214,8 @@ responses from that marker on."
 With FROM (where an end-of-prompt marker starts), only from it on."
   (agent-shell-chat--label-prompts from)
   (agent-shell-chat--label-responses from)
-  (run-hooks 'agent-shell-chat-after-relabel-hook))
+  (let ((agent-shell-chat-relabel-from from))
+    (run-hooks 'agent-shell-chat-after-relabel-hook)))
 
 (defun agent-shell-chat--relabel-all ()
   "Relabel every labeled shell buffer.
