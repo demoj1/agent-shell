@@ -1520,6 +1520,7 @@ The fallback triggers when `agent-shell--build-content-blocks' fails."
                                   (cons :last-entry-type nil)
                                   (cons :tool-calls nil)
                                   (cons :usage (list (cons :total-tokens 0)))
+                                  (cons :usage-fragment-request-count nil)
                                   (cons :idle-timer nil)))
         (agent-shell-show-busy-indicator nil)
         (agent-shell-show-usage-at-turn-end nil))
@@ -1563,6 +1564,7 @@ The fallback triggers when `agent-shell--build-content-blocks' fails."
                                     (cons :last-entry-type nil)
                                     (cons :tool-calls nil)
                                     (cons :usage (list (cons :total-tokens 0)))
+                                    (cons :usage-fragment-request-count nil)
                                     (cons :idle-timer nil)))
           (agent-shell-show-busy-indicator nil)
           (agent-shell-show-usage-at-turn-end t)
@@ -1580,7 +1582,9 @@ The fallback triggers when `agent-shell--build-content-blocks' fails."
                 ((symbol-function 'agent-shell--update-fragment)
                  (lambda (&rest args) (setq fragment args)))
                 ((symbol-function 'agent-shell--prompt-queue-process-next)
-                 (lambda (&rest _))))
+                 (lambda (&rest _)))
+                ((symbol-function 'shell-maker-busy)
+                 (lambda () t)))
         (agent-shell--send-command
          :prompt "Hello"
          :shell-buffer (current-buffer))
@@ -1592,21 +1596,73 @@ The fallback triggers when `agent-shell--build-content-blocks' fails."
 
 (ert-deftest agent-shell-usage-format-functions-test ()
   "Test the built-in usage format functions."
-  (let ((usage (list (cons :input-tokens 1000)
-                     (cons :output-tokens 110)
+  (let ((usage (list (cons :quota (list (list (cons :name "5-hour limit")
+                                              (cons :used-percent 0))
+                                        (list (cons :name "Weekly limit")
+                                              (cons :used-percent 15))
+                                        (list (cons :name "Extra usage")
+                                              (cons :description "Disabled by your organization"))))
+                     (cons :input-tokens 1000)
                      (cons :total-tokens 1110)
                      (cons :context-used 6000)
-                     (cons :context-size 1000000))))
+                     (cons :context-size 1000000)
+                     (cons :cost-amount 0.01)
+                     (cons :cost-currency "USD"))))
     (should (equal (substring-no-properties
                     (agent-shell-usage-one-line-format usage))
-                   (substring-no-properties
-                    (agent-shell--format-usage usage))))
-    (should-not (string-match-p "\n" (agent-shell-usage-one-line-format usage)))
+                   "Context: 0.6% (6k/1m) Cost: $0.01 Weekly limit: 15%"))
     (should (equal (substring-no-properties
                     (agent-shell-usage-multiline-format usage))
-                   (substring-no-properties
-                    (agent-shell--format-usage usage t))))
-    (should (string-match-p "\n" (agent-shell-usage-multiline-format usage)))))
+                   "Context       0.6% ░░░░░░░░
+5-hour limit    0% ░░░░░░░░
+Weekly limit   15% █░░░░░░░
+
+Cost          $0.01
+Extra usage   Disabled by your organization")))
+  ;; Tokens alone have nothing to show.
+  (should (equal (agent-shell-usage-multiline-format
+                  (list (cons :total-tokens 1110)))
+                 ""))
+  (should (equal (agent-shell-usage-one-line-format
+                  (list (cons :total-tokens 1110)))
+                 "")))
+
+(ert-deftest agent-shell--usage-headline-test ()
+  "Test `agent-shell--usage-headline' shows context and plan usage with data."
+  (should (equal (substring-no-properties
+                  (agent-shell--usage-headline
+                   (list (cons :context-used 6000)
+                         (cons :context-size 1000000)
+                         (cons :quota (list (list (cons :name "Weekly limit")
+                                                  (cons :used-percent 15)))))))
+                 "Context: 0.6% ░░░░░░░░ Weekly limit: 15% █░░░░░░░"))
+  (should (equal (substring-no-properties
+                  (agent-shell--usage-headline
+                   (list (cons :quota (list (list (cons :name "Weekly limit")
+                                                  (cons :used-percent 15)))))))
+                 "Weekly limit: 15% █░░░░░░░"))
+  ;; Labels are headings, numbers default and bars secondary, until
+  ;; context needs attention.
+  (let ((headline (agent-shell--usage-headline
+                   (list (cons :context-used 100000)
+                         (cons :context-size 1000000)
+                         (cons :quota (list (list (cons :name "Weekly limit")
+                                                  (cons :used-percent 15))))))))
+    (should (eq (get-text-property 0 'face headline) 'agent-shell-section-heading))
+    (should (eq (get-text-property (string-search "10.0%" headline) 'face headline)
+                'default))
+    (should (eq (get-text-property (string-search "█░░░░░░░" headline) 'face headline)
+                'agent-shell-secondary))
+    (should (eq (get-text-property (string-search "Weekly" headline) 'face headline)
+                'agent-shell-section-heading))
+    (should (eq (get-text-property (string-search "15%" headline) 'face headline)
+                'default)))
+  (let ((headline (agent-shell--usage-headline
+                   (list (cons :context-used 700000)
+                         (cons :context-size 1000000)))))
+    (should (eq (get-text-property (string-search "70.0%" headline) 'face headline)
+                'agent-shell-warning)))
+  (should-not (agent-shell--usage-headline (list (cons :total-tokens 1110)))))
 
 (ert-deftest agent-shell--send-command-asks-to-drain-queue-on-cancel-test ()
   "Test a cancelled turn moves on to the queued prompts only if confirmed.
@@ -2798,6 +2854,334 @@ fast: requesting on... done"))
     (should (equal (map-elt (plist-get (car emitted) :data) :meta)
                    '((_claude/rateLimit (status . "allowed")))))))
 
+(defun agent-shell-tests--local-time (day hour)
+  "Return December DAY 2026 at HOUR, local time."
+  (encode-time (list 0 0 hour day 12 2026 nil -1 nil)))
+
+(defun agent-shell-tests--quota-params ()
+  "Return the params of a `quota/status_update' notification.
+
+Resets are local times relative to Monday Dec 14 2026."
+  (let ((iso (lambda (day hour)
+               (format-time-string "%FT%T.000Z"
+                                   (agent-shell-tests--local-time day hour)
+                                   t))))
+    `((pools . [((poolId . "plan")
+                 (label . "Plan usage")
+                 (state . "available")
+                 (meters . [((meterId . "five_hour")
+                             (label . "5-hour limit")
+                             (usedPercent . 54.6)
+                             (window . "PT5H")
+                             (resetsAt . ,(funcall iso 14 15))
+                             (status . "ok"))
+                            ((meterId . "seven_day")
+                             (label . "Weekly limit")
+                             (usedPercent . 82.1)
+                             (window . "P7D")
+                             (resetsAt . ,(funcall iso 16 20))
+                             (status . "warning"))]))
+                ((poolId . "seven_day_fable")
+                 (label . "Fable weekly")
+                 (state . "available")
+                 (meters . [((meterId . "seven_day")
+                             (label . "Weekly limit")
+                             (usedPercent . 0)
+                             (window . "P7D")
+                             (resetsAt . ,(funcall iso 16 20)))]))
+                ((poolId . "extra_usage")
+                 (label . "Extra usage")
+                 (meters . [((meterId . "monthly_cap")
+                             (label . "Monthly spend limit")
+                             (usedPercent . 59.4)
+                             (status . "ok")
+                             (used . 118.73)
+                             (limit . 200)
+                             (unit . "USD")
+                             (resetsAt . ,(funcall iso 31 16)))]))]))))
+
+(ert-deftest agent-shell--make-quota-test ()
+  "Test `agent-shell--make-quota' names meters and keeps described pools."
+  (let ((quota (agent-shell--make-quota
+                '((pools . [((poolId . "plan")
+                             (label . "Plan usage")
+                             (meters . [((meterId . "five_hour")
+                                         (label . "5-hour limit")
+                                         (window . "PT5H")
+                                         (status . "ok"))]))
+                            ((poolId . "extra_usage")
+                             (label . "Extra usage")
+                             (description . "Disabled by your organization")
+                             (state . "unavailable")
+                             (meters . []))
+                            ((poolId . "empty")
+                             (label . "Empty")
+                             (meters . []))])))))
+    (should (equal (seq-map (lambda (meter) (map-elt meter :name)) quota)
+                   '("5-hour limit" "Extra usage")))
+    (should-not (map-elt (seq-first quota) :used-percent))
+    (should (equal (map-elt (seq-first quota) :status) "ok"))
+    (should (equal (map-elt (seq-elt quota 1) :description)
+                   "Disabled by your organization")))
+  (should (equal (seq-map (lambda (meter) (map-elt meter :name))
+                          (agent-shell--make-quota (agent-shell-tests--quota-params)))
+                 '("5-hour limit" "Weekly limit" "Fable weekly" "Extra usage")))
+  (should (equal (map-elt (seq-first (agent-shell--make-quota (agent-shell-tests--quota-params)))
+                          :resets-at)
+                 (agent-shell-tests--local-time 14 15))))
+
+(ert-deftest agent-shell--usage-bar-test ()
+  "Test `agent-shell--usage-bar' only fills the last cell at 100."
+  (should (equal (agent-shell--usage-bar 0) "░░░░░░░░"))
+  (should (equal (agent-shell--usage-bar 50) "████░░░░"))
+  (should (equal (agent-shell--usage-bar 82) "███████░"))
+  (should (equal (agent-shell--usage-bar 99) "███████░"))
+  (should (equal (agent-shell--usage-bar 100) "████████"))
+  (should (equal (agent-shell--usage-bar 120) "████████")))
+
+(ert-deftest agent-shell--quota-headline-test ()
+  "Test `agent-shell--quota-headline' picks the most used limit."
+  (let ((headline (agent-shell--quota-headline
+                   (agent-shell--make-quota (agent-shell-tests--quota-params)))))
+    (should (equal (substring-no-properties headline)
+                   "Weekly limit: 82% ███████░"))
+    (should (eq (get-text-property 0 'face headline) 'agent-shell-section-heading))
+    (should (eq (get-text-property (string-search "82%" headline) 'face headline)
+                'agent-shell-warning)))
+  ;; Spend meters never make the headline.
+  (should (equal (substring-no-properties
+                  (agent-shell--quota-headline
+                   (list (list (cons :name "5-hour limit") (cons :used-percent 10))
+                         (list (cons :name "Extra usage") (cons :used-percent 90)
+                               (cons :used 180) (cons :limit 200)))))
+                 "5-hour limit: 10% █░░░░░░░"))
+  (should-not (agent-shell--quota-headline
+               (agent-shell--make-quota
+                '((pools . [((poolId . "plan")
+                             (meters . [((meterId . "five_hour")
+                                         (label . "5-hour limit"))]))])))))
+  (should-not (agent-shell--quota-headline nil)))
+
+(ert-deftest agent-shell--format-quota-reset-test ()
+  "Test `agent-shell--format-quota-reset' adds the day or date when needed."
+  (let ((now (agent-shell-tests--local-time 14 10)))
+    (should (equal (agent-shell--format-quota-reset
+                    (agent-shell-tests--local-time 14 15) now)
+                   "15:00"))
+    (should (equal (agent-shell--format-quota-reset
+                    (agent-shell-tests--local-time 16 20) now)
+                   "Wed 20:00"))
+    (should (equal (agent-shell--format-quota-reset
+                    (agent-shell-tests--local-time 31 16) now)
+                   "Dec 31 16:00"))))
+
+(ert-deftest agent-shell--format-usage-table-test ()
+  "Test `agent-shell--format-usage-table' lays out percentages, then money."
+  (let ((table (agent-shell--format-usage-table
+                (agent-shell--usage-groups
+                 (list (cons :quota (agent-shell--make-quota
+                                     (agent-shell-tests--quota-params))))
+                 (agent-shell-tests--local-time 14 10)))))
+    (should (equal (substring-no-properties table)
+                   "5-hour limit    55% ████░░░░          15:00
+Weekly limit  ⚠ 82% ███████░      Wed 20:00
+Fable weekly     0% ░░░░░░░░      Wed 20:00
+
+Extra usage     59% █████░░░   Dec 31 16:00   $118.73 of $200"))
+    ;; Amounts stand out over secondary names, bars and reset times,
+    ;; unless a status flags the whole cell.
+    (dolist (text '("55%" "$118.73"))
+      (should (eq (get-text-property (string-search text table) 'face table)
+                  'default)))
+    (dolist (text '("5-hour limit" "████░░░░" "15:00"))
+      (should (eq (get-text-property (string-search text table) 'face table)
+                  'agent-shell-secondary)))
+    (should (eq (get-text-property (string-search "⚠" table) 'face table)
+                'agent-shell-warning))
+    (should (eq (get-text-property (string-search "███████░" table) 'face table)
+                'agent-shell-warning))
+    (should (equal (get-text-property (string-search "⚠" table) 'help-echo table)
+                   "warning")))
+  ;; Context leads the percentages, and cost leads the money.
+  (should (equal (agent-shell--format-usage-table
+                  (agent-shell--usage-groups
+                   (list (cons :context-used 274000)
+                         (cons :context-size 1000000)
+                         (cons :cost-amount 8.9)
+                         (cons :cost-currency "USD")
+                         (cons :quota (list (list (cons :name "Weekly limit")
+                                                  (cons :used-percent 16)))))))
+                 "Context       27.4% ██░░░░░░
+Weekly limit    16% █░░░░░░░
+
+Cost          $8.90"))
+  (should (equal (agent-shell--format-usage-table nil) "")))
+
+(ert-deftest agent-shell--quota-update-test ()
+  "Test quota/status_update is stored and only refreshes the last turn's usage."
+  (dolist (turn-ended '(nil t))
+    (let ((state (list (cons :quota nil)
+                       (cons :usage nil)
+                       (cons :usage-fragment-request-count (when turn-ended 3))
+                       (cons :request-count 3)
+                       (cons :last-activity-time nil)))
+          (acp-logging-enabled t)
+          (agent-shell-show-usage-at-turn-end t)
+          (fragments nil))
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args)
+                   (push args fragments)))
+                ((symbol-function 'shell-maker-busy)
+                 #'ignore))
+        (agent-shell--on-notification
+         :state state
+         :acp-notification `((method . "quota/status_update")
+                             (params . ,(agent-shell-tests--quota-params)))))
+      (should (equal (seq-map (lambda (meter) (map-elt meter :name))
+                              (map-elt state :quota))
+                     '("5-hour limit" "Weekly limit" "Fable weekly" "Extra usage")))
+      (if turn-ended
+          (progn
+            (should (= (length fragments) 1))
+            (should (equal (plist-get (car fragments) :block-id) "3-usage"))
+            (should (equal (substring-no-properties (plist-get (car fragments) :label-left))
+                           "Weekly limit: 82% ███████░"))
+            (should (plist-get (car fragments) :above-last-prompt)))
+        (should-not fragments)))))
+
+(ert-deftest agent-shell--usage-update-refreshes-last-turn-test ()
+  "Test usage_update refreshes the last turn's usage until the next turn."
+  (dolist (request-count '(3 4))
+    (let ((state (list (cons :quota nil)
+                       (cons :usage (list (cons :context-used 0)
+                                          (cons :context-size 0)))
+                       (cons :usage-fragment-request-count 3)
+                       (cons :request-count request-count)
+                       (cons :last-activity-time nil)))
+          (agent-shell-show-usage-at-turn-end t)
+          (fragments nil))
+      (cl-letf (((symbol-function 'agent-shell--update-header-and-mode-line)
+                 #'ignore)
+                ((symbol-function 'agent-shell--emit-event)
+                 #'ignore)
+                ((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args)
+                   (push args fragments)))
+                ((symbol-function 'shell-maker-busy)
+                 #'ignore))
+        (agent-shell--on-notification
+         :state state
+         :acp-notification '((method . "session/update")
+                             (params
+                              (update
+                               (sessionUpdate . "usage_update")
+                               (used . 6000)
+                               (size . 1000000))))))
+      (if (= request-count 3)
+          (should (equal (substring-no-properties (plist-get (car fragments) :label-left))
+                         "Context: 0.6% ░░░░░░░░"))
+        (should-not fragments)))))
+
+(ert-deftest agent-shell--update-usage-fragment-test ()
+  "Test the usage fragment follows `agent-shell-show-usage-at-turn-end'."
+  (dolist (show '(nil t))
+    (let ((agent-shell-show-usage-at-turn-end show)
+          (agent-shell-usage-expand-by-default t)
+          (fragment nil))
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args) (setq fragment args)))
+                ((symbol-function 'shell-maker-busy)
+                 #'ignore))
+        (agent-shell--update-usage-fragment
+         :state (list (cons :quota nil)
+                      (cons :usage (list (cons :context-used 6000)
+                                         (cons :context-size 1000000)))
+                      (cons :usage-fragment-request-count 2))))
+      (if show
+          (progn
+            (should (equal (plist-get fragment :block-id) "2-usage"))
+            (should (equal (substring-no-properties (plist-get fragment :label-left))
+                           "Context: 0.6% ░░░░░░░░"))
+            (should (equal (substring-no-properties (plist-get fragment :body))
+                           "Context  0.6% ░░░░░░░░"))
+            (should (plist-get fragment :expanded)))
+        (should-not fragment))))
+  ;; Cost alone has no bar to summarize, so the label falls back to Usage.
+  (let ((agent-shell-show-usage-at-turn-end t)
+        (fragment nil))
+    (cl-letf (((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args) (setq fragment args)))
+              ((symbol-function 'shell-maker-busy)
+               #'ignore))
+      (agent-shell--update-usage-fragment
+       :state (list (cons :quota nil)
+                    (cons :usage (list (cons :cost-amount 8.9)
+                                       (cons :cost-currency "USD")))
+                    (cons :usage-fragment-request-count 2))))
+    (should (equal (substring-no-properties (plist-get fragment :label-left))
+                   "Usage")))
+  ;; Nothing to show, no fragment.
+  (let ((agent-shell-show-usage-at-turn-end t)
+        (fragment nil))
+    (cl-letf (((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args) (setq fragment args)))
+              ((symbol-function 'shell-maker-busy)
+               #'ignore))
+      (agent-shell--update-usage-fragment
+       :state (list (cons :quota nil)
+                    (cons :usage (list (cons :total-tokens 1500)))
+                    (cons :usage-fragment-request-count 2))))
+    (should-not fragment)))
+
+(ert-deftest agent-shell--send-command-turn-end-plan-usage-test ()
+  "Test a finished turn's usage includes plan usage, and a cancelled one has none."
+  (dolist (stop-reason '("end_turn" "cancelled"))
+    (let ((captured-on-success nil)
+          (fragments nil)
+          (agent-shell--state (list (cons :buffer (current-buffer))
+                                    (cons :event-subscriptions nil)
+                                    (cons :client 'test-client)
+                                    (cons :session (list (cons :id "test-session") (cons :title nil)))
+                                    (cons :last-entry-type nil)
+                                    (cons :tool-calls nil)
+                                    (cons :usage (list (cons :total-tokens 0)))
+                                    (cons :quota (agent-shell--make-quota
+                                                  (agent-shell-tests--quota-params)))
+                                    (cons :usage-fragment-request-count nil)
+                                    (cons :idle-timer nil)))
+          (agent-shell-show-busy-indicator nil)
+          (agent-shell-show-usage-at-turn-end t))
+      (cl-letf (((symbol-function 'agent-shell--state)
+                 (lambda () agent-shell--state))
+                ((symbol-function 'agent-shell--send-request)
+                 (lambda (&rest args)
+                   (setq captured-on-success (plist-get args :on-success))))
+                ((symbol-function 'agent-shell--finish-output)
+                 (lambda (&rest _)))
+                ((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args) (push args fragments)))
+                ((symbol-function 'agent-shell--prompt-queue-process-next)
+                 (lambda (&rest _)))
+                ((symbol-function 'agent-shell--prompt-queue-display)
+                 (lambda (&rest _)))
+                ((symbol-function 'shell-maker-busy)
+                 (lambda () t)))
+        (agent-shell--send-command
+         :prompt "Hello"
+         :shell-buffer (current-buffer))
+        (funcall captured-on-success `((stopReason . ,stop-reason)))
+        (let ((usage (seq-find (lambda (fragment)
+                                 (string-suffix-p "-usage"
+                                                  (plist-get fragment :block-id)))
+                               fragments)))
+          (if (equal stop-reason "end_turn")
+              (progn
+                (should (string-match-p "Weekly limit" (plist-get usage :body)))
+                (should (equal (map-elt agent-shell--state :usage-fragment-request-count)
+                               (map-elt agent-shell--state :request-count))))
+            (should-not usage)
+            (should-not (map-elt agent-shell--state :usage-fragment-request-count))))))))
+
 (ert-deftest agent-shell--make-auth-status-test ()
   "Test `agent-shell--make-auth-status' skips accounts without a label."
   (should (equal (agent-shell--make-auth-status
@@ -3903,7 +4287,7 @@ driven by a single helper on both paths."
                        (headers . []))])))))
 
 (ert-deftest agent-shell--system-prompt-test ()
-  "Per-agent `:system-prompt' wins, and nothing is sent without the capability."
+  "Built-in prompt leads, per-agent `:system-prompt' wins, none without capability."
   (let ((agent-shell-system-prompt "Global prompt."))
     ;; The agent config's prompt wins when present.
     (let ((agent-shell--state
@@ -3912,13 +4296,17 @@ driven by a single helper on both paths."
                            :identifier 'test
                            :system-prompt "Per-agent prompt."))))
       (map-put! agent-shell--state :supports-system-prompt t)
-      (should (equal (agent-shell--system-prompt) "Per-agent prompt.")))
+      (should (equal (agent-shell--system-prompt)
+                     (concat agent-shell-builtin-system-prompt
+                             "\n\nPer-agent prompt."))))
     ;; Falls back to the global variable when the config has no override.
     (let ((agent-shell--state
            (agent-shell--make-state
             :agent-config (agent-shell-make-agent-config :identifier 'test))))
       (map-put! agent-shell--state :supports-system-prompt t)
-      (should (equal (agent-shell--system-prompt) "Global prompt."))
+      (should (equal (agent-shell--system-prompt)
+                     (concat agent-shell-builtin-system-prompt
+                             "\n\nGlobal prompt.")))
       ;; Agents not advertising the capability get no prompt.
       (map-put! agent-shell--state :supports-system-prompt nil)
       (should-not (agent-shell--system-prompt))))
@@ -3926,8 +4314,48 @@ driven by a single helper on both paths."
         (agent-shell--state
          (agent-shell--make-state
           :agent-config (agent-shell-make-agent-config :identifier 'test))))
+    ;; The built-in instructions are sent on their own.
     (map-put! agent-shell--state :supports-system-prompt t)
-    (should-not (agent-shell--system-prompt))))
+    (should (equal (agent-shell--system-prompt)
+                   agent-shell-builtin-system-prompt))
+    ;; Unless they are turned off too, leaving nothing to send.
+    (let ((agent-shell-builtin-system-prompt nil))
+      (should-not (agent-shell--system-prompt))))
+  ;; Turning off the built-in instructions keeps the user's prompt.
+  (let ((agent-shell-builtin-system-prompt nil)
+        (agent-shell-system-prompt "Global prompt.")
+        (agent-shell--state
+         (agent-shell--make-state
+          :agent-config (agent-shell-make-agent-config :identifier 'test))))
+    (map-put! agent-shell--state :supports-system-prompt t)
+    (should (equal (agent-shell--system-prompt) "Global prompt."))))
+
+(ert-deftest agent-shell--ignored-system-prompt-warning-test ()
+  "Warn only about user-configured prompts, naming the one ignored."
+  (let ((agent-shell-builtin-system-prompt "Built-in.")
+        (agent-shell-system-prompt nil)
+        (agent-shell--state
+         (agent-shell--make-state
+          :agent-config (agent-shell-make-agent-config
+                         :identifier 'test
+                         :mode-line-name "Test"))))
+    ;; The built-in prompt alone never warns.
+    (should-not (agent-shell--ignored-system-prompt-warning))
+    (let ((agent-shell-system-prompt "Global prompt."))
+      (should (equal (agent-shell--ignored-system-prompt-warning)
+                     "Test does not support system prompts, ignoring `agent-shell-system-prompt'"))
+      ;; Agents supporting system prompts don't warn.
+      (map-put! agent-shell--state :supports-system-prompt t)
+      (should-not (agent-shell--ignored-system-prompt-warning))))
+  (let ((agent-shell-system-prompt "Global prompt.")
+        (agent-shell--state
+         (agent-shell--make-state
+          :agent-config (agent-shell-make-agent-config
+                         :identifier 'test
+                         :mode-line-name "Test"
+                         :system-prompt "Per-agent prompt."))))
+    (should (equal (agent-shell--ignored-system-prompt-warning)
+                   "Test does not support system prompts, ignoring its agent config's :system-prompt"))))
 
 (ert-deftest agent-shell--initiate-new-session-sends-system-prompt-test ()
   "Send the configured system prompt with session/new."
@@ -3950,9 +4378,10 @@ driven by a single helper on both paths."
         (agent-shell--initiate-new-session :shell-buffer (current-buffer)
                                            :on-session-init #'ignore))
       (should (equal (map-nested-elt request '(:params systemPrompt))
-                     '((mode . "append")
+                     `((mode . "append")
                        (content . [((type . "text")
-                                    (text . "Keep answers short."))])))))))
+                                    (text . ,(concat agent-shell-builtin-system-prompt
+                                                     "\n\nKeep answers short.")))])))))))
 
 (ert-deftest agent-shell--completion-bounds-test ()
   "Test `agent-shell--completion-bounds' function."
@@ -5617,20 +6046,71 @@ instead."
 (ert-deftest agent-shell--outgoing-request-decorator-reaches-client ()
   "Test that :outgoing-request-decorator from state reaches the ACP client."
   (with-temp-buffer
-    (let* ((my-decorator (lambda (request) request))
-           (agent-shell--state (agent-shell--make-state
-                                :agent-config nil
-                                :buffer (current-buffer)
-                                :client-maker (lambda (_buffer)
-                                                (agent-shell--make-acp-client
-                                                 :command "cat"
-                                                 :context-buffer (current-buffer)))
-                                :outgoing-request-decorator my-decorator)))
+    (let ((agent-shell--state (agent-shell--make-state
+                               :agent-config nil
+                               :buffer (current-buffer)
+                               :client-maker (lambda (_buffer)
+                                               (agent-shell--make-acp-client
+                                                :command "cat"
+                                                :context-buffer (current-buffer)))
+                               :outgoing-request-decorator (lambda (acp-request)
+                                                             (cons '(:decorated . t) acp-request)))))
       ;; setq-local needed for buffer-local-value in agent-shell--make-acp-client
       (setq-local agent-shell--state agent-shell--state)
       (let ((client (funcall (map-elt agent-shell--state :client-maker)
                              (current-buffer))))
-        (should (eq (map-elt client :outgoing-request-decorator) my-decorator))))))
+        (should (equal (funcall (map-elt client :outgoing-request-decorator)
+                                '((:method . "initialize")))
+                       '((:decorated . t) (:method . "initialize"))))))))
+
+(ert-deftest agent-shell--decorate-outgoing-request-test ()
+  "Test hook decorators run in order, then the shell's decorator last.
+A decorator returning nil or erroring leaves the request unchanged."
+  (with-temp-buffer
+    (let ((calls nil)
+          (agent-shell-outgoing-request-decorator-functions nil))
+      (setq-local agent-shell--state
+                  (agent-shell--make-state
+                   :agent-config nil
+                   :buffer (current-buffer)
+                   :outgoing-request-decorator
+                   (lambda (acp-request)
+                     (push 'single calls)
+                     (should (map-elt acp-request :first))
+                     (cons '(:single . t) acp-request))))
+      (add-hook 'agent-shell-outgoing-request-decorator-functions
+                (lambda (args)
+                  (push 'first calls)
+                  (should (eq (map-elt args :state) agent-shell--state))
+                  (cons '(:first . t) (map-elt args :acp-request))))
+      (add-hook 'agent-shell-outgoing-request-decorator-functions
+                (lambda (_args)
+                  (push 'nil-returning calls)
+                  nil)
+                90)
+      ;; Buffer-local, with t running the global ones too.
+      (add-hook 'agent-shell-outgoing-request-decorator-functions
+                (lambda (_args)
+                  (push 'erroring calls)
+                  (error "Broken decorator"))
+                95 t)
+      (let ((inhibit-message t))
+        (should (equal (agent-shell--decorate-outgoing-request
+                        :shell-buffer (current-buffer)
+                        :acp-request '((:method . "initialize")))
+                       '((:single . t) (:first . t) (:method . "initialize")))))
+      (should (equal (reverse calls) '(first nil-returning erroring single))))))
+
+(ert-deftest agent-shell--decorate-outgoing-request-dead-buffer-test ()
+  "Test a killed shell buffer leaves the request undecorated."
+  (let ((buffer (generate-new-buffer " *dead-shell*"))
+        (agent-shell-outgoing-request-decorator-functions
+         (list (lambda (_args) '((:method . "decorated"))))))
+    (kill-buffer buffer)
+    (should (equal (agent-shell--decorate-outgoing-request
+                    :shell-buffer buffer
+                    :acp-request '((:method . "initialize")))
+                   '((:method . "initialize"))))))
 
 (ert-deftest agent-shell--outgoing-request-decorator-modifies-request ()
   "Test that :outgoing-request-decorator modifies the sent request."
@@ -5937,6 +6417,51 @@ instead."
         (let ((model (agent-shell--make-header-model agent-shell--state)))
           (should (assq :session-id model))
           (should-not (map-elt model :session-id)))))))
+
+;; Session title and custom header style
+
+(ert-deftest agent-shell--make-header-model-includes-session-title-test ()
+  "Test `agent-shell--make-header-model' includes :session-title."
+  (with-temp-buffer
+    (setq-local agent-shell--state
+                `((:agent-config . ((:buffer-name . "Claude Code")
+                                    (:icon-name . nil)))
+                  (:session . ((:id . "test-session-id")
+                               (:title . "Fix flaky tests")))))
+    (cl-letf (((symbol-function 'agent-shell--context-usage-indicator)
+               (lambda () nil))
+              ((symbol-function 'agent-shell--busy-indicator-frame)
+               (lambda () nil)))
+      (should (equal (map-elt (agent-shell--make-header-model agent-shell--state)
+                              :session-title)
+                     "Fix flaky tests")))))
+
+(ert-deftest agent-shell--make-header-function-style-test ()
+  "Test a function `agent-shell-header-style' renders a copy of the model."
+  (with-temp-buffer
+    (setq-local agent-shell--state
+                `((:agent-config . ((:buffer-name . "Claude Code")
+                                    (:icon-name . nil)))
+                  (:session . ((:id . "test-session-id")
+                               (:title . "Fix flaky tests")))))
+    (cl-letf (((symbol-function 'agent-shell--context-usage-indicator)
+               (lambda () nil))
+              ((symbol-function 'agent-shell--busy-indicator-frame)
+               (lambda () nil))
+              ((symbol-function 'agent-shell--session-id-indicator)
+               (lambda () nil)))
+      (let ((model (agent-shell--make-header-model agent-shell--state))
+            (agent-shell--header-cache nil)
+            (agent-shell-header-style
+             (lambda (header-model)
+               (setf (map-elt header-model :project-name) "changed")
+               (concat (map-elt header-model :buffer-name) " ➤ "
+                       (map-elt header-model :session-title)))))
+        (should (equal "Claude Code ➤ Fix flaky tests"
+                       (substring-no-properties
+                        (agent-shell--render-header-model model))))
+        ;; The caller's model is left untouched.
+        (should-not (equal (map-elt model :project-name) "changed"))))))
 
 (ert-deftest agent-shell--make-header-text-includes-session-id-test ()
   "Test `agent-shell--make-header' text mode includes session ID."
@@ -7846,6 +8371,18 @@ interaction (e.g. \"1/2\" after switching to the latest interaction)."
       (kill-buffer viewport-buffer)
       (kill-buffer shell-buffer))))
 
+(ert-deftest agent-shell-viewport--position-without-shell-buffer-test ()
+  "Test `agent-shell-viewport--position' returns nil without a shell buffer."
+  (let ((viewport-buffer (generate-new-buffer " *agent-shell killed shell* [viewport]")))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil)))
+            (agent-shell-viewport-view-mode))
+          (should-not (agent-shell-viewport--shell-buffer))
+          (should-not (agent-shell-viewport--position :force-refresh t)))
+      (kill-buffer viewport-buffer))))
+
 (ert-deftest agent-shell-viewport--initialize-overrides-prompt-font-lock-face-test ()
   "The echoed viewport prompt must override copied input font-lock faces."
   (let ((agent-shell-header-style 'text)
@@ -8731,9 +9268,9 @@ A handled notification skips core but still records activity."
                         (push 'adapter calls)
                         (cons '(adapted . t) (plist-get args :acp-notification)))
                       :notification-handler
-                      (lambda (event)
-                        (setq handler-state (map-elt event :state))
-                        (should (map-nested-elt event '(:acp-notification adapted)))
+                      (lambda (args)
+                        (setq handler-state (map-elt args :state))
+                        (should (map-nested-elt args '(:acp-notification adapted)))
                         (push 'handler calls)
                         handled)))))
         (map-put! state :client (acp-make-client
@@ -8753,6 +9290,81 @@ A handled notification skips core but still records activity."
                        (if handled
                            '(adapter handler)
                          '(adapter handler core))))))))
+
+(ert-deftest agent-shell--subscribe-to-client-events-incoming-notification-functions-test ()
+  "Test claiming hooks run after the adapter, before the provider handler.
+A claim skips the provider handler and core but still records activity."
+  (dolist (claimed '(nil t))
+    (with-temp-buffer
+      (let* ((calls nil)
+             (hook-state nil)
+             (agent-shell-incoming-notification-functions
+              (list (lambda (args)
+                      (setq hook-state (map-elt args :state))
+                      (should (map-nested-elt args '(:acp-notification adapted)))
+                      (push 'hook calls)
+                      claimed)))
+             (state (agent-shell--make-state
+                     :buffer (current-buffer)
+                     :agent-config
+                     (agent-shell-make-agent-config
+                      :identifier 'test
+                      :notification-adapter
+                      (lambda (&rest args)
+                        (push 'adapter calls)
+                        (cons '(adapted . t) (plist-get args :acp-notification)))
+                      :notification-handler
+                      (lambda (_args)
+                        (push 'handler calls)
+                        nil)))))
+        (map-put! state :client (acp-make-client
+                                :command "unused"
+                                :context-buffer (current-buffer)))
+        (cl-letf (((symbol-function 'agent-shell--on-notification)
+                   (lambda (&rest _args)
+                     (push 'core calls))))
+          (agent-shell--subscribe-to-client-events :state state)
+          (dolist (handler (map-nested-elt state '(:client :notification-handlers)))
+            (funcall handler '((method . "_example/status")))))
+        (should (eq hook-state state))
+        ;; Core is stubbed, so only a claimed notification records activity.
+        (should (eq (and (map-elt state :last-activity-time) t) claimed))
+        (should (equal (reverse calls)
+                       (if claimed
+                           '(adapter hook)
+                         '(adapter hook handler core))))))))
+
+(ert-deftest agent-shell--subscribe-to-client-events-incoming-request-functions-test ()
+  "Test claiming hooks run before core, and a claim skips core."
+  (dolist (claimed '(nil t))
+    (with-temp-buffer
+      (let* ((calls nil)
+             (hook-args nil)
+             (agent-shell-incoming-request-functions
+              (list (lambda (args)
+                      (setq hook-args args)
+                      (push 'hook calls)
+                      claimed)))
+             (state (agent-shell--make-state
+                     :buffer (current-buffer)
+                     :agent-config (agent-shell-make-agent-config
+                                    :identifier 'test))))
+        (map-put! state :client (acp-make-client
+                                :command "unused"
+                                :context-buffer (current-buffer)))
+        (cl-letf (((symbol-function 'agent-shell--on-request)
+                   (lambda (&rest _args)
+                     (push 'core calls))))
+          (agent-shell--subscribe-to-client-events :state state)
+          (dolist (handler (map-nested-elt state '(:client :request-handlers)))
+            (funcall handler '((method . "_example/ask") (id . 1)))))
+        (should (eq (map-elt hook-args :state) state))
+        (should (equal (map-elt hook-args :acp-request)
+                       '((method . "_example/ask") (id . 1))))
+        (should (equal (reverse calls)
+                       (if claimed
+                           '(hook)
+                         '(hook core))))))))
 
 (ert-deftest agent-shell--buffer-name-prefix-test ()
   "Test `agent-shell--buffer-name-prefix' across formats."
@@ -8813,6 +9425,7 @@ A handled notification skips core but still records activity."
   "Return an `agent-shell-mode' buffer NAME with BASE-NAME and session TITLE."
   (with-current-buffer (generate-new-buffer name)
     (setq major-mode 'agent-shell-mode)
+    (setq default-directory "/tmp/")
     (setq-local agent-shell--state
                 (agent-shell--make-state
                  :agent-config '((:buffer-name . "Claude")
@@ -8897,33 +9510,115 @@ A handled notification skips core but still records activity."
     candidates))
 
 (ert-deftest agent-shell--read-shell-buffer-titled-names-test ()
-  "Test titled names of one agent list exactly as their untitled names did."
-  (let ((agent-shell-buffer-name-format 'default)
-        (untitled (list (agent-shell-tests--make-named-shell
-                         "Claude Agent @ proj" nil "Fix flaky tests")
-                        (agent-shell-tests--make-named-shell
-                         "Claude Agent @ proj<2>" nil "Add tests"))))
+  "Test titled names drop their <N> unless another shares name and title."
+  (let* ((agent-shell-buffer-name-format 'agent-shell-buffer-name-with-title)
+         (shells (list (agent-shell-tests--make-named-shell
+                        "Claude @ proj: Fix flaky tests"
+                        "Claude @ proj" "Fix flaky tests")
+                       (agent-shell-tests--make-named-shell
+                        "Claude @ proj: Add tests"
+                        "Claude @ proj<2>" "Add tests")
+                       (agent-shell-tests--make-named-shell
+                        "Claude @ proj<3>")
+                       (agent-shell-tests--make-named-shell
+                        "Claude @ proj<4>"))))
     (unwind-protect
-        (let ((expected (agent-shell-tests--picker-candidates untitled)))
-          (seq-do #'kill-buffer untitled)
-          (setq untitled nil)
-          (let* ((agent-shell-buffer-name-format 'agent-shell-buffer-name-with-title)
-                 (titled (list (agent-shell-tests--make-named-shell
-                                "Claude @ proj: Fix flaky tests"
-                                "Claude @ proj" "Fix flaky tests")
-                               (agent-shell-tests--make-named-shell
-                                "Claude @ proj: Add tests"
-                                "Claude @ proj<2>" "Add tests"))))
-            (unwind-protect
-                (progn
-                  (should (equal (mapcar #'substring-no-properties expected)
-                                 '("proj    ready Fix flaky tests"
-                                   "proj<2> ready Add tests")))
-                  (should (equal-including-properties
-                           (agent-shell-tests--picker-candidates titled)
-                           expected)))
-              (seq-do #'kill-buffer titled))))
-      (seq-do #'kill-buffer untitled))))
+        (should (equal (mapcar #'substring-no-properties
+                               (agent-shell-tests--picker-candidates shells))
+                       '("proj    ready Fix flaky tests  /tmp"
+                         "proj    ready Add tests  /tmp"
+                         "proj<3> ready   /tmp"
+                         "proj<4> ready   /tmp")))
+      (seq-do #'kill-buffer shells))))
+
+(ert-deftest agent-shell--read-shell-buffer-default-names-test ()
+  "Test names in the `default' format list as their buffers are named."
+  (let ((agent-shell-buffer-name-format 'default)
+        (shells (list (agent-shell-tests--make-named-shell
+                       "Claude Agent @ proj" nil "Fix flaky tests")
+                      (agent-shell-tests--make-named-shell
+                       "Claude Agent @ proj<2>" nil "Add tests"))))
+    (unwind-protect
+        (should (equal (mapcar #'substring-no-properties
+                               (agent-shell-tests--picker-candidates shells))
+                       '("proj    ready Fix flaky tests  /tmp"
+                         "proj<2> ready Add tests  /tmp")))
+      (seq-do #'kill-buffer shells))))
+
+(ert-deftest agent-shell--format-relative-time-test ()
+  "Test times read as their largest whole unit, and nil as nil."
+  (should-not (agent-shell--format-relative-time nil))
+  (dolist (case '((0 . "now")
+                  (59 . "now")
+                  (60 . "1m")
+                  (3599 . "59m")
+                  (3600 . "1h")
+                  (7199 . "1h")
+                  (86399 . "23h")
+                  (86400 . "1d")
+                  (604799 . "6d")
+                  (604800 . "1w")
+                  (2591999 . "4w")
+                  (2592000 . "1mo")
+                  (31535999 . "12mo")
+                  (31536000 . "1y")
+                  (94608000 . "3y")))
+    (should (equal (agent-shell--format-relative-time
+                    (time-subtract nil (car case)))
+                   (cdr case)))))
+
+(ert-deftest agent-shell--read-shell-buffer-active-test ()
+  "Test candidates show how long ago each shell was active, right-aligned."
+  (let ((agent-shell-buffer-name-format 'agent-shell-buffer-name-with-title)
+        (shells (list (agent-shell-tests--make-named-shell
+                       "Claude @ a" nil "First")
+                      (agent-shell-tests--make-named-shell
+                       "Claude @ b" nil "Second")
+                      (agent-shell-tests--make-named-shell
+                       "Claude @ c" nil "Third"))))
+    (unwind-protect
+        (progn
+          (with-current-buffer (nth 0 shells)
+            (map-put! agent-shell--state :last-activity-time
+                      (time-subtract nil 180)))
+          (with-current-buffer (nth 1 shells)
+            (map-put! agent-shell--state :last-activity-time
+                      (time-subtract nil (* 12 60))))
+          (should (equal (mapcar #'substring-no-properties
+                                 (agent-shell-tests--picker-candidates shells))
+                         '("a ready  3m First  /tmp"
+                           "b ready 12m Second  /tmp"
+                           "c ready     Third  /tmp"))))
+      (seq-do #'kill-buffer shells))))
+
+(ert-deftest agent-shell--truncate-location-test ()
+  "Test long locations keep their end, cut to the given width."
+  (should (equal (agent-shell--truncate-location
+                  :location "~/src/proj" :max-width 20)
+                 "~/src/proj"))
+  (should (equal (agent-shell--truncate-location
+                  :location "~/src/worktrees/fix-flaky-tests" :max-width 20)
+                 "…ees/fix-flaky-tests")))
+
+(ert-deftest agent-shell--read-shell-buffer-location-test ()
+  "Test candidates end with their location, flush right and matchable."
+  (let ((agent-shell-buffer-name-format 'agent-shell-buffer-name-with-title)
+        (shell (agent-shell-tests--make-named-shell
+                "Claude @ proj" nil "Fix flaky tests")))
+    (unwind-protect
+        (progn
+          (with-current-buffer shell
+            (setq default-directory "/src/worktrees/fix-flaky-tests/"))
+          (cl-letf (((symbol-function 'window-width) (lambda (&rest _) 60)))
+            (let ((candidate (car (agent-shell-tests--picker-candidates
+                                   (list shell)))))
+              (should (equal (substring-no-properties candidate)
+                             "proj ready Fix flaky tests  …ees/fix-flaky-tests"))
+              (should (equal (get-text-property
+                              (- (length candidate) (length "…ees/fix-flaky-tests") 1)
+                              'display candidate)
+                             '(space :align-to (- right 21)))))))
+      (kill-buffer shell))))
 
 (ert-deftest agent-shell--refresh-buffer-name-test ()
   "A function format renames the shell, until renamed by other means."
@@ -9317,6 +10012,105 @@ into, so busy state alone no longer sends the region to the queue."
             :busy t)
            '(:at-prompt t :mark-at-reading-place t))))
 
+(ert-deftest agent-shell-quote-region-xref-go-back-test ()
+  "Quoting puts the reading place on xref's stack, so going back resumes it."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (save-window-excursion
+                (switch-to-buffer (current-buffer))
+                (goto-char (point-min))
+                (search-forward "list the")
+                (let ((reading-place (point))
+                      (xref--history (cons nil nil)))
+                  (cl-letf (((symbol-function 'agent-shell--get-region)
+                             (lambda (&rest _) '((:content . "list the"))))
+                            ((symbol-function 'agent-shell--typing-at-prompt-p) #'ignore)
+                            ((symbol-function 'shell-maker-point-at-last-prompt-p) #'ignore)
+                            ((symbol-function 'region-active-p) (lambda () t)))
+                    (agent-shell-quote-region))
+                  (xref-go-back)
+                  (list :back-at-reading-place (= (point) reading-place))))))
+           '(:back-at-reading-place t))))
+
+(ert-deftest agent-shell-insert-xref-go-back-test ()
+  "Sending context from another buffer lets `xref-go-back' return to it."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((shell (current-buffer))
+                    (origin (generate-new-buffer "*agent-shell-origin*"))
+                    (agent-shell-prefer-viewport-interaction nil)
+                    (xref--history (cons nil nil)))
+                (unwind-protect
+                    (with-selected-window (frame-first-window)
+                      (save-window-excursion
+                        (delete-other-windows)
+                        (switch-to-buffer origin)
+                        (insert "some source")
+                        (goto-char 3)
+                        (agent-shell-insert :text "context" :shell-buffer shell)
+                        (let ((landed-in-shell (eq (window-buffer) shell)))
+                          (xref-go-back)
+                          (list :landed-in-shell landed-in-shell
+                                :back-in-origin (eq (current-buffer) origin)
+                                :back-at-point (= (point) 3)))))
+                  (kill-buffer origin)))))
+           '(:landed-in-shell t :back-in-origin t :back-at-point t))))
+
+(ert-deftest agent-shell--dwim-xref-go-back-test ()
+  "Carrying context into a shell lets `xref-go-back' return to its source."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((shell (current-buffer))
+                    (origin (generate-new-buffer "*agent-shell-origin*"))
+                    (agent-shell-prefer-viewport-interaction nil)
+                    (xref--history (cons nil nil)))
+                (unwind-protect
+                    (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                               (lambda (&rest _) shell))
+                              ((symbol-function 'agent-shell--context)
+                               (lambda (&rest _) "context from source")))
+                      (with-selected-window (frame-first-window)
+                        (save-window-excursion
+                          (delete-other-windows)
+                          (switch-to-buffer origin)
+                          (insert "some source")
+                          (goto-char 3)
+                          (agent-shell--dwim)
+                          (let ((landed-in-shell (eq (window-buffer) shell)))
+                            (xref-go-back)
+                            (list :landed-in-shell landed-in-shell
+                                  :back-in-origin (eq (current-buffer) origin)
+                                  :back-at-point (= (point) 3))))))
+                  (kill-buffer origin)))))
+           '(:landed-in-shell t :back-in-origin t :back-at-point t))))
+
+(ert-deftest agent-shell--push-origin-test ()
+  "Only landing in a shell other than the origin's buffer is pushed."
+  (let ((origin-buffer (generate-new-buffer "*agent-shell-origin*"))
+        (other (generate-new-buffer "*agent-shell-other*"))
+        (shell (generate-new-buffer "*agent-shell-shell*"))
+        (xref--history (cons nil nil)))
+    (with-current-buffer shell
+      (setq major-mode 'agent-shell-mode))
+    (unwind-protect
+        (with-selected-window (frame-first-window)
+          (save-window-excursion
+            (switch-to-buffer origin-buffer)
+            (let ((origin (point-marker)))
+              (agent-shell--push-origin origin)
+              (should-error (xref-go-back) :type 'user-error)
+              (switch-to-buffer other)
+              (agent-shell--push-origin origin)
+              (should-error (xref-go-back) :type 'user-error)
+              (switch-to-buffer shell)
+              (agent-shell--push-origin origin)
+              (xref-go-back)
+              (should (eq (current-buffer) origin-buffer)))))
+      (seq-do #'kill-buffer (list origin-buffer other shell)))))
+
 (ert-deftest agent-shell-quote-region-waits-for-prompt-test ()
   "Quoting before the first prompt waits for it, like other inserts.
 
@@ -9452,6 +10246,90 @@ command runs locally instead of on the remote host."
                                                      :shell-buffer (current-buffer)
                                                      :no-focus t))
     (should (string-empty-p (buffer-string)))))
+
+(ert-deftest agent-shell--insert-to-shell-buffer-lands-above-text-test ()
+  "Point lands above inserted text, on a line of its own after earlier input.
+
+An empty prompt lands on the prompt line.  Anything typed or inserted
+before gets a blank line to land on, rather than the end of whatever
+came before."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((input-start (agent-shell--prompt-input-start))
+                    (landings nil))
+                (cl-letf (((symbol-function 'agent-shell--display-buffer) #'ignore))
+                  (seq-doseq (text '("first.el:1" "second.el:2"))
+                    (goto-char (point-min))
+                    (agent-shell--insert-to-shell-buffer :text text
+                                                         :shell-buffer (current-buffer))
+                    (push (point) landings)
+                    (when (equal text "first.el:1")
+                      (insert "blah"))))
+                (list :input (buffer-substring-no-properties input-start (point-max))
+                      :landings (seq-map (lambda (pos) (- pos input-start))
+                                         (seq-reverse landings))))))
+           '(:input "blah\n\nfirst.el:1\n\n\n\nsecond.el:2"
+             :landings (0 18)))))
+
+(ert-deftest agent-shell--insert-to-shell-buffer-back-to-back-test ()
+  "Context sent twice without typing in between stays one blank line apart.
+
+Point stays on the prompt line, above both."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((input-start (agent-shell--prompt-input-start)))
+                (cl-letf (((symbol-function 'agent-shell--display-buffer) #'ignore))
+                  (agent-shell--insert-to-shell-buffer :text "first.el:1"
+                                                       :shell-buffer (current-buffer))
+                  (agent-shell--insert-to-shell-buffer :text "second.el:2"
+                                                       :shell-buffer (current-buffer)))
+                (list :input (buffer-substring-no-properties input-start (point-max))
+                      :at-prompt (= (point) input-start)))))
+           '(:input "\n\nfirst.el:1\n\nsecond.el:2" :at-prompt t))))
+
+(ert-deftest agent-shell-viewport--append-text-test ()
+  "Appending to the compose buffer keeps its layout newline."
+  (with-temp-buffer
+    (insert (propertize "\n" 'cursor-intangible t))
+    (should (equal (agent-shell-viewport--append-text "first.el:1")
+                   '((:start . 2) (:end . 14) (:landing . 2))))
+    (should (equal (agent-shell-viewport--append-text "second.el:2")
+                   '((:start . 14) (:end . 27) (:landing . 2))))
+    (should (equal (buffer-string) "\n\n\nfirst.el:1\n\nsecond.el:2"))))
+
+(ert-deftest agent-shell--append-to-input-test ()
+  "Appended text sits one blank line below the input, under one landing.
+
+An untouched landing is reused, so context sent back to back stays a
+single blank line apart.  Typing on it earns the next text a landing of
+its own, and trailing blank lines are trimmed either way."
+  (with-temp-buffer
+    (let ((results nil))
+      (push (map-elt (agent-shell--append-to-input :text "a" :input-start 1 :land t)
+                     :landing)
+            results)
+      (push (map-elt (agent-shell--append-to-input :text "b" :input-start 1 :land t)
+                     :landing)
+            results)
+      (push (buffer-string) results)
+      (goto-char 1)
+      (insert "q")
+      (push (map-elt (agent-shell--append-to-input :text "c" :input-start 1 :land t)
+                     :landing)
+            results)
+      (push (buffer-string) results)
+      (goto-char (point-max))
+      (insert "\n\n \n")
+      (push (map-elt (agent-shell--append-to-input :text "d" :input-start 1)
+                     :landing)
+            results)
+      (push (buffer-string) results)
+      (should (equal (seq-reverse results)
+                     '(1 1 "\n\na\n\nb"
+                       10 "q\n\na\n\nb\n\n\n\nc"
+                       nil "q\n\na\n\nb\n\n\n\nc\n\nd"))))))
 
 (ert-deftest agent-shell-submit-leaves-refused-input-untouched-test ()
   "A refused prompt leaves what was typed exactly as it was.
@@ -10340,6 +11218,38 @@ for the selected window's buffer instead."
       (kill-buffer shell-buffer)
       (kill-buffer other-buffer))))
 
+(ert-deftest agent-shell--realign-on-font-change-schedules-shell-windows ()
+  "Schedule a re-align for shell windows when the font changes.
+A font change keeps window sizes, so the window change hooks stay
+quiet, yet tables laid out in the old font need laying out again."
+  (let ((shell-buffer (generate-new-buffer "*realign-shell*"))
+        (other-buffer (generate-new-buffer "*realign-other*"))
+        (scheduled-for nil))
+    (unwind-protect
+        (save-window-excursion
+          (with-current-buffer shell-buffer
+            (agent-shell--enable-realign))
+          (dolist (hook '(after-setting-font-hook
+                          enable-theme-functions
+                          disable-theme-functions))
+            (should (memq #'agent-shell--realign-on-font-change
+                          (symbol-value hook))))
+          (should (memq #'agent-shell--realign-on-font-change
+                        (buffer-local-value 'text-scale-mode-hook
+                                            shell-buffer)))
+          (set-window-buffer (selected-window) shell-buffer)
+          (set-window-buffer (split-window) other-buffer)
+          (cl-letf (((symbol-function 'run-with-idle-timer)
+                     (lambda (_secs _repeat _fn buffer)
+                       (push buffer scheduled-for)
+                       'timer)))
+            (agent-shell--realign-on-font-change)
+            ;; Theme hooks pass the theme along.
+            (agent-shell--realign-on-font-change 'some-theme))
+          (should (equal scheduled-for (list shell-buffer shell-buffer))))
+      (kill-buffer shell-buffer)
+      (kill-buffer other-buffer))))
+
 (ert-deftest agent-shell--make-permission-actions-orders-allow-before-reject ()
   "Offer allowing before rejecting, whatever order the agent sent.
 Regression: Claude Code sends `reject_once' first, which used to render
@@ -10455,6 +11365,49 @@ the global hook value must stay quiet."
                    (get-text-property
                     0 'font-lock-face
                     (map-elt (agent-shell-make-tool-call-label state "t1") :title))))))
+
+(ert-deftest agent-shell-make-tool-call-label-quiets-paths-test ()
+  "Commands standing in for a label abbreviate home and elide long paths."
+  (let* ((process-environment (cons "HOME=/home/me" process-environment))
+         (title (map-elt (agent-shell-make-tool-call-label
+                          '((:tool-calls . (("t1" . ((:kind . "execute")
+                                                     (:status . "completed")
+                                                     (:title . "cd /home/me/stuff/code/agent-shell/tests/fixtures/app; make")))))
+                            (:buffer . nil))
+                          "t1")
+                         :title)))
+    (should (equal (substring-no-properties title)
+                   "cd ~/stuff/code/agent-shell/tests/fixtures/app; make"))
+    ;; Displays as ~/stuff/code/.../tests/fixtures/app.
+    (should (equal (get-text-property (string-search "agent-shell" title) 'display title)
+                   "..."))
+    (should-not (get-text-property (string-search "code" title) 'display title))
+    (should-not (get-text-property (string-search "tests" title) 'display title))))
+
+(ert-deftest agent-shell-update-fragment-reveals-elided-label-path-test ()
+  "A rendered label's elided path reveals whole while point is on its line."
+  (agent-shell-tests--with-persistent-prompt-shell
+   (lambda ()
+     (agent-shell--update-fragment
+      :state agent-shell--state
+      :block-id "t1"
+      :label-left "Command"
+      :label-right (agent-shell--elide-paths
+                    "cd /opt/homebrew/Cellar/emacs-plus@31/31.1/share/emacs/31.1/lisp; make")
+      :expanded t)
+     (let ((code (save-excursion
+                   (goto-char (point-min))
+                   (search-forward "emacs-plus")
+                   (match-beginning 0))))
+       (agent-shell--reveal-elided-paths)
+       (should (equal (get-text-property code 'display) "..."))
+       (goto-char code)
+       (beginning-of-line)
+       (agent-shell--reveal-elided-paths)
+       (should-not (get-text-property code 'display))
+       (should (equal (buffer-substring-no-properties
+                       code (+ code (length "emacs-plus@31/31.1/share")))
+                      "emacs-plus@31/31.1/share"))))))
 
 (ert-deftest agent-shell-make-tool-call-label-dims-read-line-range-test ()
   "A read's trailing line range renders as an annotation beside its path."
@@ -10659,7 +11612,9 @@ would ever render it."
         (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
                   ((symbol-function 'image-supported-file-p) (lambda (_f) t))
                   ((symbol-function 'create-image) (lambda (&rest _) '(image :fake t)))
-                  ((symbol-function 'image-flush) (lambda (&rest _) nil)))
+                  ((symbol-function 'image-flush) (lambda (&rest _) nil))
+                  ;; Batch has no font to measure on a faked graphical display.
+                  ((symbol-function 'default-font-width) (lambda () 1)))
           (with-temp-buffer
             (insert (format "plot\n\n![alt](%s)" image-file))
             (put-text-property (point-min) (point-max) 'agent-shell-ui-section 'body)
@@ -11112,7 +12067,9 @@ fragment) and `interrupted' (the running turn cancelled)."
         ;; A turn is running when the guards check, which is what lets the
         ;; steer go out at all.  BUSY is what the shell reports later, when
         ;; the agent's answer comes back.
-        (running t))
+        (running t)
+        ;; A steer is recorded in the input history before it is sent.
+        (comint-input-ring (make-ring 10)))
     (cl-letf (((symbol-function 'agent-shell--shell-buffer)
                (lambda (&rest _) (current-buffer)))
               ((symbol-function 'agent-shell--state)
@@ -11432,8 +12389,8 @@ After [link](https://after.com/x)
     (agent-shell-previous-item)
     (should (looking-at-p "Quoted"))))
 
-(ert-deftest agent-shell-table-cells-claim-no-keys-of-their-own ()
-  "A rendered table leaves the buffer's keys alone.
+(ert-deftest agent-shell-table-cells-leave-tab-to-item-navigation ()
+  "A rendered table's cells bind RET to copy, leaving TAB alone.
 
 Cell navigation used to come from a keymap text property, which took
 precedence over `agent-shell-mode-map' and so kept TAB from ever
@@ -11446,7 +12403,8 @@ reaching item navigation."
     (use-local-map agent-shell-mode-map)
     (should (search-forward "A"))
     (goto-char (match-beginning 0))
-    (should-not (get-text-property (point) 'keymap))
+    (should (eq #'agent-shell-markdown-copy-table-cell-at-point
+                (key-binding (kbd "RET"))))
     (should (eq #'agent-shell-next-item (key-binding (kbd "TAB"))))
     ;; A link in a cell still keeps its own.
     (should (search-forward "docs"))
@@ -12353,6 +13311,7 @@ unless the turn's end renders it there as well."
                                    (cons :last-entry-type nil)
                                    (cons :tool-calls nil)
                                    (cons :usage (list (cons :total-tokens 0)))
+                                   (cons :usage-fragment-request-count nil)
                                    (cons :idle-timer nil)))
          (agent-shell-show-busy-indicator nil)
          (agent-shell-show-usage-at-turn-end nil))
@@ -12439,6 +13398,223 @@ at or after point, which puts diagnostics from other lines at point."
                    (push (apply #'format format-string args) messages)))))
       (agent-shell-active-message-hide :active-message active-message))
     (should-not messages)))
+
+(ert-deftest agent-shell-new-shell-prefix-prompts-for-agent-test ()
+  "A prefix argument prompts for the agent despite a preferred one."
+  (let ((agent-shell-preferred-agent-config 'preferred-agent)
+        (picked '((:identifier . picked-agent)))
+        (dwim-args nil))
+    (cl-letf (((symbol-function 'agent-shell--resolved-agent-configs)
+               (lambda () (list '((:identifier . preferred-agent)))))
+              ((symbol-function 'agent-shell-select-config)
+               (lambda (&rest _) picked))
+              ((symbol-function 'agent-shell--offer-saved-sessions)
+               #'ignore)
+              ((symbol-function 'agent-shell--dwim)
+               (lambda (&rest args) (setq dwim-args args))))
+      (agent-shell-new-shell)
+      (should (equal dwim-args '(:new-shell t)))
+      (agent-shell-new-shell '(4))
+      (should (equal dwim-args (list :new-shell t :config picked))))))
+
+(ert-deftest agent-shell-quick-prompt-requires-preferred-config-test ()
+  "Without a preferred agent, no shell starts and nothing is read."
+  (let ((agent-shell-preferred-agent-config nil)
+        (started nil))
+    (cl-letf (((symbol-function 'agent-shell--new-shell)
+               (lambda (&rest _) (setq started t)))
+              ((symbol-function 'read-from-minibuffer)
+               (lambda (&rest _) (error "Should not prompt"))))
+      (should-error (call-interactively #'agent-shell-quick-prompt)
+                    :type 'user-error)
+      (should-error (agent-shell-quick-prompt :prompt "hello")
+                    :type 'user-error))
+    (should-not started)))
+
+(ert-deftest agent-shell-quick-prompt-submits-to-shell-buffer-test ()
+  "The prompt goes to the new shell buffer, never the viewport."
+  (let ((config '((:identifier . quick-agent)))
+        (agent-shell-preferred-agent-config '(preselect . quick-agent))
+        (agent-shell-prefer-viewport-interaction t)
+        (shell-buffer (generate-new-buffer " *quick*"))
+        (new-shell-args nil)
+        (insert-args nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--resolved-agent-configs)
+                   (lambda () (list config)))
+                  ((symbol-function 'agent-shell--new-shell-cwd)
+                   (lambda () "/project/"))
+                  ((symbol-function 'read-from-minibuffer)
+                   (lambda (&rest _) "do the thing"))
+                  ((symbol-function 'agent-shell--new-shell)
+                   (lambda (&rest args) (setq new-shell-args args) shell-buffer))
+                  ((symbol-function 'agent-shell--insert-to-shell-buffer)
+                   (lambda (&rest args) (setq insert-args args)))
+                  ((symbol-function 'agent-shell-viewport--show-buffer)
+                   (lambda (&rest _) (error "Should not use viewport"))))
+          (call-interactively #'agent-shell-quick-prompt)
+          (should (equal (plist-get new-shell-args :location) "/project/"))
+          (should (equal (plist-get new-shell-args :config) config))
+          (should (equal (plist-get insert-args :text) "do the thing"))
+          (should (plist-get insert-args :submit))
+          (should (eq (plist-get insert-args :shell-buffer) shell-buffer)))
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-quick-prompt-copies-region-into-minibuffer-test ()
+  "An active region becomes the minibuffer's initial input."
+  (let ((agent-shell-preferred-agent-config 'quick-agent)
+        (transient-mark-mode t)
+        (initial-input nil)
+        (read-keymap nil)
+        (insert-args nil))
+    (cl-letf (((symbol-function 'agent-shell--resolved-agent-configs)
+               (lambda () (list '((:identifier . quick-agent)))))
+              ((symbol-function 'agent-shell--new-shell-cwd)
+               (lambda () "/project/"))
+              ((symbol-function 'read-from-minibuffer)
+               (lambda (_prompt &optional initial keymap &rest _)
+                 (should minibuffer-allow-text-properties)
+                 (setq initial-input initial)
+                 (setq read-keymap keymap)
+                 (concat "explain this" (car initial))))
+              ((symbol-function 'agent-shell--new-shell)
+               (lambda (&rest _) (current-buffer)))
+              ((symbol-function 'agent-shell--insert-to-shell-buffer)
+               (lambda (&rest args) (setq insert-args args))))
+      (with-temp-buffer
+        (insert "selected text")
+        (set-mark (point-min))
+        (goto-char (point-max))
+        (activate-mark)
+        (call-interactively #'agent-shell-quick-prompt)
+        (should (equal (substring-no-properties (car initial-input))
+                       "\n\nselected text"))
+        (should (equal (cdr initial-input) 1))
+        (should (eq read-keymap agent-shell-quick-prompt-map))
+        (should (equal (substring-no-properties (plist-get insert-args :text))
+                       "explain this\n\nselected text"))
+        (should-not (region-active-p))))))
+
+(ert-deftest agent-shell-quick-prompt-yank-inserts-clipboard-image-test ()
+  "A clipboard image is appended after a blank line, leaving point put."
+  (let ((saved-to nil))
+    (cl-letf (((symbol-function 'window-system) (lambda (&rest _) 'ns))
+              ((symbol-function 'agent-shell--dot-subdir)
+               (lambda (_subdir) "/project/.agent-shell/screenshots"))
+              ((symbol-function 'agent-shell--save-clipboard-image)
+               (lambda (&rest args)
+                 (setq saved-to (plist-get args :destination-dir))
+                 "/project/.agent-shell/screenshots/clipboard.png"))
+              ((symbol-function 'agent-shell--get-files-context)
+               (lambda (&rest args)
+                 (format "@%s" (car (plist-get args :files)))))
+              ((symbol-function 'yank)
+               (lambda (&rest _) (error "Should not yank text"))))
+      (with-temp-buffer
+        (insert "look at\n\nregion")
+        (goto-char 8)
+        (agent-shell-quick-prompt-yank)
+        (should (equal saved-to "/project/.agent-shell/screenshots"))
+        (should (equal (buffer-string)
+                       "look at\n\nregion\n\n@/project/.agent-shell/screenshots/clipboard.png"))
+        (should (equal (point) 8))))))
+
+(ert-deftest agent-shell-quick-prompt-yank-falls-back-to-yank-test ()
+  "Without a clipboard image, text is yanked as usual."
+  (let ((kill-ring '("killed text"))
+        (kill-ring-yank-pointer nil)
+        (interprogram-paste-function nil))
+    (setq kill-ring-yank-pointer kill-ring)
+    (cl-letf (((symbol-function 'window-system) (lambda (&rest _) 'ns))
+              ((symbol-function 'agent-shell--dot-subdir)
+               (lambda (_subdir) "/project/.agent-shell/screenshots"))
+              ((symbol-function 'agent-shell--save-clipboard-image)
+               (lambda (&rest _) nil)))
+      (with-temp-buffer
+        (agent-shell-quick-prompt-yank)
+        (should (equal (buffer-string) "killed text"))))))
+
+(ert-deftest agent-shell--unchanged-lengths-test ()
+  "Test `agent-shell--unchanged-lengths' function."
+  (let ((case-fold-search t))
+    (dolist (case '(("abc" "abc" nil)
+                    ("abc" "abcd" ((:prefix . 3) (:suffix . 0)))
+                    ("abcd" "abc" ((:prefix . 3) (:suffix . 0)))
+                    ("" "x" ((:prefix . 0) (:suffix . 0)))
+                    ("x" "" ((:prefix . 0) (:suffix . 0)))
+                    ("aXa" "aYa" ((:prefix . 1) (:suffix . 1)))
+                    ("aaa" "aaaa" ((:prefix . 3) (:suffix . 0)))
+                    ("Abc" "abc" ((:prefix . 0) (:suffix . 2)))
+                    ("héllo" "hallo" ((:prefix . 1) (:suffix . 3)))
+                    ("say hello world" "say hi world" ((:prefix . 5) (:suffix . 6)))
+                    ;; Suffix stops short of overlapping the prefix.
+                    ("hello world" "hello brave world" ((:prefix . 6) (:suffix . 5)))))
+      (with-temp-buffer
+        (insert (nth 0 case))
+        (let ((destination-buffer (current-buffer)))
+          (with-temp-buffer
+            (insert (nth 1 case))
+            (should (equal (agent-shell--unchanged-lengths
+                            :destination-buffer destination-buffer
+                            :replacement-buffer (current-buffer))
+                           (nth 2 case)))))))))
+
+(ert-deftest agent-shell--replace-file-buffer-contents-change-range-test ()
+  "Test change hooks see only the edited region."
+  (skip-unless (>= emacs-major-version 31))
+  (with-temp-buffer
+    (insert "hello world")
+    (let ((destination-buffer (current-buffer))
+          (changes))
+      (add-hook 'after-change-functions
+                (lambda (beg end _length)
+                  (push (cons beg end) changes))
+                nil t)
+      (with-temp-buffer
+        (insert "hello brave world")
+        (let ((replacement-buffer (current-buffer)))
+          (with-current-buffer destination-buffer
+            (agent-shell--replace-file-buffer-contents
+             :replacement-buffer replacement-buffer
+             :max-secs 1.0)
+            (should (equal (buffer-string) "hello brave world"))
+            (should changes)
+            (should (seq-every-p (lambda (change)
+                                   (and (>= (car change) 7)
+                                        (<= (cdr change) 13)))
+                                 changes))))))))
+
+(ert-deftest agent-shell--replace-file-buffer-contents-timeout-test ()
+  "Test a timed out replacement keeps markers in unchanged text.
+Change hooks still see the whole, unnarrowed buffer."
+  (skip-unless (>= emacs-major-version 31))
+  (let ((old (concat "préfixe " (make-string 200000 ?A) " suffixe"))
+        (new (concat "préfixe " (make-string 200001 ?a) " suffixe")))
+    (with-temp-buffer
+      (insert old)
+      (let ((destination-buffer (current-buffer))
+            (prefix-marker (copy-marker 2))
+            (suffix-marker (copy-marker (1- (point-max))))
+            (case-fold-search t)
+            (hook-ran))
+        (add-hook 'before-change-functions
+                  (lambda (_beg _end)
+                    (setq hook-ran t)
+                    (should case-fold-search)
+                    (should (= (point-min) 1))
+                    (should (= (point-max) (1+ (length old)))))
+                  nil t)
+        (with-temp-buffer
+          (insert new)
+          (let ((replacement-buffer (current-buffer)))
+            (with-current-buffer destination-buffer
+              (should-not (agent-shell--replace-file-buffer-contents
+                           :replacement-buffer replacement-buffer
+                           :max-secs 0.000001))
+              (should hook-ran)
+              (should (equal (buffer-string) new))
+              (should (= (marker-position prefix-marker) 2))
+              (should (= (marker-position suffix-marker) (1- (point-max)))))))))))
 
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here

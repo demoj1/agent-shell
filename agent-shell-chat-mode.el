@@ -437,6 +437,10 @@ which is layout padding like the `line-prefix' a copy already drops.
 
 Returns `buffer-substring' unchanged when chat mode is off.
 
+Like `buffer-substring', signals `args-out-of-range' when START or END
+is outside the accessible portion of the buffer.  A kill past the end
+of the buffer, such as \\`M-- DEL' near the end, passes such a range.
+
 For example, over a labelled turn whose buffer text is \"Claude> hi\"
 but which shows
 
@@ -445,6 +449,9 @@ but which shows
   hi
 
 returns \"Me\\n\\nhi\"."
+  (unless (and (<= (point-min) start (point-max))
+               (<= (point-min) end (point-max)))
+    (signal 'args-out-of-range (list start end)))
   (if (bound-and-true-p agent-shell-chat-mode)
       (let ((pieces nil)
             (pos start))
@@ -1330,16 +1337,16 @@ replaced by the label, a blank line, and the marker the input follows:
                                      'face 'default)))
     overlay))
 
-(defun agent-shell-chat--decorate-queued-prompt (event)
-  "Label the queued prompt being read for EVENT\\='s shell.
+(defun agent-shell-chat--decorate-queued-prompt (args)
+  "Label the queued prompt being read for the shell in ARGS.
 
 Runs from `agent-shell-prompt-queue-setup-minibuffer-functions' with the
 minibuffer current, and leaves shells with chat mode off alone.
 
-EVENT is an alist as that hook documents, for example:
+ARGS is an alist as that hook documents, for example:
 
   \\='((:shell-buffer . #<buffer Claude Agent @ agent-shell>))"
-  (when-let* ((shell-buffer (map-elt event :shell-buffer))
+  (when-let* ((shell-buffer (map-elt args :shell-buffer))
               ((buffer-local-value 'agent-shell-chat-mode shell-buffer)))
     (agent-shell-chat--decorate-prompt-region (point-min) (minibuffer-prompt-end))))
 
